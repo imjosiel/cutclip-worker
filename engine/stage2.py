@@ -96,12 +96,6 @@ def _apply_moment_boundaries(
     candidates: list[Candidate], moment_results: dict[str, dict[str, Any]], video_duration: float,
     *, min_seconds: float = 10.0, max_seconds: float = 75.0,
 ) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
-    """Turn MomentJudge boundary offsets into actual candidate boundaries.
-
-    Start offsets are relative to the candidate start (negative = earlier).
-    End offsets are relative to the candidate end (positive = later).
-    The result is clamped to the source video and bounded to sane clip lengths.
-    """
     updated: list[Candidate] = []
     enriched_results: dict[str, dict[str, Any]] = {}
     for candidate in candidates:
@@ -109,77 +103,41 @@ def _apply_moment_boundaries(
         if not result:
             updated.append(candidate)
             continue
-
-        original_start = candidate.start
-        original_end = candidate.end
+        original_start = candidate.start; original_end = candidate.end
         try:
-            start_offset = float(result.get("recommended_start_offset", 0.0))
-            end_offset = float(result.get("recommended_end_offset", 0.0))
+            start_offset = float(result.get("recommended_start_offset", 0.0)); end_offset = float(result.get("recommended_end_offset", 0.0))
         except (TypeError, ValueError):
-            start_offset = 0.0
-            end_offset = 0.0
-
-        # Keep an LLM from accidentally turning an offset into an enormous seek.
-        start_offset = max(-30.0, min(15.0, start_offset))
-        end_offset = max(-15.0, min(30.0, end_offset))
-        start = max(0.0, original_start + start_offset)
-        end = min(video_duration if video_duration > 0 else float("inf"), original_end + end_offset)
-
-        if end <= start:
-            start, end = original_start, original_end
-
+            start_offset = 0.0; end_offset = 0.0
+        start_offset = max(-30.0, min(15.0, start_offset)); end_offset = max(-15.0, min(30.0, end_offset))
+        start = max(0.0, original_start + start_offset); end = min(video_duration if video_duration > 0 else float("inf"), original_end + end_offset)
+        if end <= start: start, end = original_start, original_end
         duration = end - start
         if duration > max_seconds:
-            # Preserve the moment's center rather than arbitrarily trimming one side.
-            center = (start + end) / 2.0
-            start = max(0.0, center - max_seconds / 2.0)
-            end = start + max_seconds
-            if video_duration > 0 and end > video_duration:
-                end = video_duration
-                start = max(0.0, end - max_seconds)
+            center = (start + end) / 2.0; start = max(0.0, center - max_seconds / 2.0); end = start + max_seconds
+            if video_duration > 0 and end > video_duration: end = video_duration; start = max(0.0, end - max_seconds)
         elif duration < min_seconds:
-            # Expand around the recommended window, preferring the side that has room.
-            needed = min_seconds - duration
-            before_room = start
-            after_room = (video_duration - end) if video_duration > 0 else needed
-            before_add = min(needed / 2.0, before_room)
-            after_add = min(needed - before_add, after_room)
-            start -= before_add
-            end += after_add
+            needed = min_seconds - duration; before_room = start; after_room = (video_duration - end) if video_duration > 0 else needed
+            before_add = min(needed / 2.0, before_room); after_add = min(needed - before_add, after_room)
+            start -= before_add; end += after_add
             remaining = min_seconds - (end - start)
             if remaining > 1e-6 and start > 0:
-                add = min(remaining, start)
-                start -= add
-                remaining -= add
-            if remaining > 1e-6 and video_duration > 0:
-                end = min(video_duration, end + remaining)
-
+                add = min(remaining, start); start -= add; remaining -= add
+            if remaining > 1e-6 and video_duration > 0: end = min(video_duration, end + remaining)
         words = tuple(word for word in candidate.segment.words if word.end > start and word.start < end)
-        adjusted = replace(candidate, segment=ClipSegment(start=start, end=end, words=words))
-        updated.append(adjusted)
-
-        enriched_results[candidate.candidate_id] = {
-            **result,
-            "original_start": original_start,
-            "original_end": original_end,
-            "applied_start": start,
-            "applied_end": end,
-            "applied_duration": adjusted.duration,
-        }
-
+        adjusted = replace(candidate, segment=ClipSegment(start=start, end=end, words=words)); updated.append(adjusted)
+        enriched_results[candidate.candidate_id] = {**result, "original_start": original_start, "original_end": original_end, "applied_start": start, "applied_end": end, "applied_duration": adjusted.duration}
     return updated, enriched_results
 
 
-def _apply_visual_reasoning(video_path: Path | None, candidates: list[Candidate], artifacts_dir: Path) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
+def _apply_visual_reasoning(video_path: Path | None, candidates: list[Candidate], artifacts_dir: Path, *, max_candidates: int) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
     config = VisionJudgeConfig.from_env()
     if video_path is None or config is None:
         write_json(artifacts_dir / "visual_judgments.json", {"version": 3, "enabled": False, "results": []})
         return candidates, {}
     judge = CandidateVisionJudge(config)
-    limit = max(1, int(os.getenv("VISION_LLM_MAX_CANDIDATES", "12")))
+    limit = max(1, min(max_candidates, len(candidates)))
     ordered = sorted(candidates, key=_cheap_score, reverse=True)
-    results: list[dict[str, Any]] = []
-    result_map: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []; result_map: dict[str, dict[str, Any]] = {}
     enriched_by_id = {candidate.candidate_id: candidate for candidate in candidates}
     for candidate in ordered[:limit]:
         try:
@@ -200,17 +158,16 @@ def _apply_visual_reasoning(video_path: Path | None, candidates: list[Candidate]
 
 def _apply_moment_reasoning(
     candidates: list[Candidate], judgments: dict[str, CandidateJudgment], visual_results: dict[str, dict[str, Any]],
-    segments: list[ClipSegment], artifacts_dir: Path,
+    segments: list[ClipSegment], artifacts_dir: Path, *, max_candidates: int,
 ) -> dict[str, dict[str, Any]]:
     config = MomentJudgeConfig.from_env()
     if config is None:
         write_json(artifacts_dir / "moment_judgments.json", {"version": 1, "enabled": False, "results": []})
         return {}
     judge = MomentJudge(config)
-    limit = max(1, int(os.getenv("MOMENT_LLM_MAX_CANDIDATES", "12")))
+    limit = max(1, min(max_candidates, len(candidates)))
     ordered = sorted(candidates, key=_cheap_score, reverse=True)[:limit]
-    results: dict[str, dict[str, Any]] = {}
-    payload: list[dict[str, Any]] = []
+    results: dict[str, dict[str, Any]] = {}; payload: list[dict[str, Any]] = []
     for candidate in ordered:
         before, after = _context_for_candidate(candidate, segments)
         try:
@@ -220,30 +177,9 @@ def _apply_moment_reasoning(
         results[candidate.candidate_id] = result
         previous = judgments.get(candidate.candidate_id)
         if previous is not None:
-            judgments[candidate.candidate_id] = replace(
-                previous,
-                clip_worthy=bool(result.get("clip_worthy", previous.clip_worthy)),
-                hook=float(result.get("hook", previous.hook)),
-                context_independence=float(result.get("context_independence", previous.context_independence)),
-                coherence=float(result.get("coherence", previous.coherence)),
-                substance=float(result.get("substance", previous.substance)),
-                payoff=float(result.get("payoff", previous.payoff)),
-                confidence=float(result.get("confidence", previous.confidence)),
-                reason=str(result.get("reason", previous.reason)),
-                title=str(result.get("suggested_title", previous.title)),
-                model=str(result.get("model", config.model)),
-                raw={**previous.raw, "moment_judgment": result},
-            )
+            judgments[candidate.candidate_id] = replace(previous, clip_worthy=bool(result.get("clip_worthy", previous.clip_worthy)), hook=float(result.get("hook", previous.hook)), context_independence=float(result.get("context_independence", previous.context_independence)), coherence=float(result.get("coherence", previous.coherence)), substance=float(result.get("substance", previous.substance)), payoff=float(result.get("payoff", previous.payoff)), confidence=float(result.get("confidence", previous.confidence)), reason=str(result.get("reason", previous.reason)), title=str(result.get("suggested_title", previous.title)), model=str(result.get("model", config.model)), raw={**previous.raw, "moment_judgment": result})
         else:
-            judgments[candidate.candidate_id] = CandidateJudgment(
-                candidate_id=candidate.candidate_id,
-                clip_worthy=bool(result.get("clip_worthy", False)), hook=float(result.get("hook", 0.0)),
-                context_independence=float(result.get("context_independence", 0.0)), coherence=float(result.get("coherence", 0.0)),
-                substance=float(result.get("substance", 0.0)), payoff=float(result.get("payoff", 0.0)),
-                confidence=float(result.get("confidence", 0.0)), reason=str(result.get("reason", "")),
-                title=str(result.get("suggested_title", "")), model=str(result.get("model", config.model)),
-                raw={"moment_judgment": result},
-            )
+            judgments[candidate.candidate_id] = CandidateJudgment(candidate_id=candidate.candidate_id, clip_worthy=bool(result.get("clip_worthy", False)), hook=float(result.get("hook", 0.0)), context_independence=float(result.get("context_independence", 0.0)), coherence=float(result.get("coherence", 0.0)), substance=float(result.get("substance", 0.0)), payoff=float(result.get("payoff", 0.0)), confidence=float(result.get("confidence", 0.0)), reason=str(result.get("reason", "")), title=str(result.get("suggested_title", "")), model=str(result.get("model", config.model)), raw={"moment_judgment": result})
         payload.append({"candidate_id": candidate.candidate_id, **result})
     write_json(artifacts_dir / "moment_judgments.json", {"version": 1, "enabled": True, "model": config.model, "results": payload})
     return results
@@ -252,25 +188,18 @@ def _apply_moment_reasoning(
 def run_stage2(
     transcript_path: Path, artifacts_dir: Path, *, video_path: Path | None = None,
     max_judge_candidates: int = 24, max_results: int = 10,
+    max_visual_candidates: int | None = None, max_moment_candidates: int | None = None,
     judge: CandidateSemanticJudge | None = None, rank_config: RankConfig = RankConfig(),
 ) -> dict[str, Any]:
     """Run semantic candidate selection plus multimodal event discovery and judging."""
     artifacts_dir.mkdir(parents=True, exist_ok=True)
-    words = load_words(transcript_path)
-    segments = segment_words(words)
-    semantic_candidates = generate_candidates(segments)
-    visual_candidates: list[Candidate] = []
-    audio_candidates: list[Candidate] = []
-    media_samples = []
-    video_duration = 0.0
+    words = load_words(transcript_path); segments = segment_words(words); semantic_candidates = generate_candidates(segments)
+    visual_candidates: list[Candidate] = []; audio_candidates: list[Candidate] = []; media_samples = []; video_duration = 0.0
     if video_path is not None:
         media_samples = build_media_index(video_path, artifacts_dir / "media_index.json")
-        if media_samples:
-            video_duration = max(sample.timestamp for sample in media_samples) + 1.0
-        if os.getenv("VISUAL_DISCOVERY_ENABLED", "1").lower() not in {"0", "false", "no"}:
-            visual_candidates = discover_visual_candidates(video_path, max_candidates=max(8, max_judge_candidates))
-        if os.getenv("AUDIO_DISCOVERY_ENABLED", "1").lower() not in {"0", "false", "no"}:
-            audio_candidates = discover_audio_candidates(media_samples, duration=video_duration, max_candidates=max(8, max_judge_candidates))
+        if media_samples: video_duration = max(sample.timestamp for sample in media_samples) + 1.0
+        if os.getenv("VISUAL_DISCOVERY_ENABLED", "1").lower() not in {"0", "false", "no"}: visual_candidates = discover_visual_candidates(video_path, max_candidates=max(8, max_judge_candidates))
+        if os.getenv("AUDIO_DISCOVERY_ENABLED", "1").lower() not in {"0", "false", "no"}: audio_candidates = discover_audio_candidates(media_samples, duration=video_duration, max_candidates=max(8, max_judge_candidates))
         semantic_candidates = [annotate_candidate_features(candidate, media_samples) for candidate in semantic_candidates]
     else:
         write_json(artifacts_dir / "media_index.json", {"version": 1, "samples": []})
@@ -282,49 +211,33 @@ def run_stage2(
     write_json(artifacts_dir / "audio_candidates.json", {"version": 1, "count": len(audio_candidates), "candidates": [_candidate_payload(c) for c in audio_candidates]})
 
     candidates_for_judge = sorted(candidates, key=_cheap_score, reverse=True)[:max_judge_candidates]
-    semantic_judge = judge or CandidateSemanticJudge()
-    final_candidates: list[Candidate] = []
-    judgments: dict[str, CandidateJudgment] = {}
+    semantic_judge = judge or CandidateSemanticJudge(); final_candidates: list[Candidate] = []; judgments: dict[str, CandidateJudgment] = {}
     for original in candidates_for_judge:
         discovery_only = (original.features.get("visual_discovery", 0.0) > 0.0 or original.features.get("audio_discovery", 0.0) > 0.0) and not original.segment.words
-        if discovery_only:
-            final_candidates.append(original)
-            continue
-        before, after = _context_for_candidate(original, segments)
-        first = semantic_judge.evaluate(original, before=before, after=after)
+        if discovery_only: final_candidates.append(original); continue
+        before, after = _context_for_candidate(original, segments); first = semantic_judge.evaluate(original, before=before, after=after)
         candidate = _expand_candidate(original, segments, before=first.needs_before, after=first.needs_after)
         if candidate.start != original.start or candidate.end != original.end:
-            expanded_before, expanded_after = _context_for_candidate(candidate, segments)
-            judgments[candidate.candidate_id] = semantic_judge.evaluate(candidate, before=expanded_before, after=expanded_after)
-        else:
-            judgments[candidate.candidate_id] = first
+            expanded_before, expanded_after = _context_for_candidate(candidate, segments); judgments[candidate.candidate_id] = semantic_judge.evaluate(candidate, before=expanded_before, after=expanded_after)
+        else: judgments[candidate.candidate_id] = first
         final_candidates.append(candidate)
 
-    final_candidates, visual_results = _apply_visual_reasoning(video_path, final_candidates, artifacts_dir)
+    visual_budget = max_visual_candidates if max_visual_candidates is not None else min(24, max(1, max_results))
+    moment_budget = max_moment_candidates if max_moment_candidates is not None else min(24, max(1, max_results))
+    final_candidates, visual_results = _apply_visual_reasoning(video_path, final_candidates, artifacts_dir, max_candidates=visual_budget)
     for candidate in final_candidates:
         if not candidate.segment.words and candidate.candidate_id not in judgments:
-            visual = visual_results.get(candidate.candidate_id, {})
-            judgments[candidate.candidate_id] = _visual_judgment(candidate, visual)
-
-    moment_results = _apply_moment_reasoning(final_candidates, judgments, visual_results, segments, artifacts_dir)
+            visual = visual_results.get(candidate.candidate_id, {}); judgments[candidate.candidate_id] = _visual_judgment(candidate, visual)
+    moment_results = _apply_moment_reasoning(final_candidates, judgments, visual_results, segments, artifacts_dir, max_candidates=moment_budget)
     final_candidates, moment_results = _apply_moment_boundaries(final_candidates, moment_results, video_duration)
     write_json(artifacts_dir / "moment_judgments.json", {"version": 2, "enabled": bool(moment_results), "model": MomentJudgeConfig.from_env().model if MomentJudgeConfig.from_env() else "", "results": [{"candidate_id": candidate_id, **result} for candidate_id, result in moment_results.items()]})
 
-    fingerprint = config_fingerprint(
-        transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size, max_judge_candidates, max_results, rank_config,
-        getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(), MomentJudgeConfig.from_env(),
-        "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v2", "moment-boundaries-v1",
-    )
+    fingerprint = config_fingerprint(transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size, max_judge_candidates, max_results, visual_budget, moment_budget, rank_config, getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(), MomentJudgeConfig.from_env(), "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v2", "moment-boundaries-v1")
     write_json(artifacts_dir / "candidate_judgments.json", {"version": 8, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
 
     ranked = rank_candidates(final_candidates, judgments, config=rank_config, max_results=max_results)
     ranked_payload = []
     for rank, (candidate, quality) in enumerate(ranked, start=1):
-        ranked_payload.append({
-            "rank": rank, "candidate_id": candidate.candidate_id, "start": candidate.start, "end": candidate.end, "duration": candidate.duration,
-            "text": candidate.segment.text, "words": [_word_payload(word) for word in candidate.segment.words], "features": candidate.features,
-            "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]),
-            "moment_type": moment_results.get(candidate.candidate_id, {}).get("moment_type", ""),
-        })
+        ranked_payload.append({"rank": rank, "candidate_id": candidate.candidate_id, "start": candidate.start, "end": candidate.end, "duration": candidate.duration, "text": candidate.segment.text, "words": [_word_payload(word) for word in candidate.segment.words], "features": candidate.features, "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]), "moment_type": moment_results.get(candidate.candidate_id, {}).get("moment_type", "")})
     write_json(artifacts_dir / "ranked_candidates.json", {"version": 8, "fingerprint": fingerprint, "results": ranked_payload})
     return {"candidates": len(candidates), "semantic_candidates": len(semantic_candidates), "visual_candidates": len(visual_candidates), "audio_candidates": len(audio_candidates), "judged": len(judgments), "moment_judged": len(moment_results), "ranked": len(ranked)}
