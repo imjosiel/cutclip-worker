@@ -10,11 +10,32 @@ class JobStatusEnum(str, Enum):
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
 
+class PositionConfig(BaseModel):
+    x: float = Field(default=0.5, ge=0.0, le=1.0)
+    y: float = Field(default=0.72, ge=0.0, le=1.0)
+    anchor: str = "center"
+
+class CaptionStyleConfig(BaseModel):
+    enabled: bool = True
+    active_color: str = Field(default="#00FF00", pattern=r"^#[0-9A-Fa-f]{6}$")
+    font: str = "Arial Black"
+    font_size: int = Field(default=70, ge=8, le=200)
+    words_per_phrase: int = Field(default=4, ge=1, le=12)
+    position: PositionConfig = Field(default_factory=PositionConfig)
+
+class TitleStyleConfig(BaseModel):
+    enabled: bool = True
+    mode: str = Field(default="all", pattern=r"^(all|top_n|none)$")
+    top_n: int = Field(default=5, ge=1, le=50)
+    font: str = "Arial Black"
+    font_size: int = Field(default=48, ge=8, le=200)
+    duration: float = Field(default=3.5, ge=0.1, le=30.0)
+    position: PositionConfig = Field(default_factory=lambda: PositionConfig(y=0.18))
+    video_through_text: bool = True
+
 class StyleConfig(BaseModel):
-    subtitle_color: str = Field(default="#00FF00", pattern=r"^#[0-9A-Fa-f]{6}$")
-    title_cutout_enabled: bool = True
-    font_name: str = "Arial Black"
-    vertical_position: int = 1620
+    captions: CaptionStyleConfig = Field(default_factory=CaptionStyleConfig)
+    title: TitleStyleConfig = Field(default_factory=TitleStyleConfig)
 
 class CreateJobPayload(BaseModel):
     job_id: str
