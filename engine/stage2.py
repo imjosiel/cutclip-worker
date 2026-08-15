@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .artifacts import config_fingerprint, read_json, write_json
+from .artifacts import config_fingerprint, write_json
 from .candidates import generate_candidates
 from .domain import Candidate, CandidateJudgment, ClipSegment
 from .judge import CandidateSemanticJudge
@@ -63,6 +62,19 @@ def _cheap_score(candidate: Candidate) -> float:
     return 0.45 * asr_confidence + 0.35 * duration_bonus + 0.20 * word_density
 
 
+def _context_for_candidate(candidate: Candidate, segments: list[ClipSegment]) -> tuple[str, str]:
+    """Find the discourse unit containing the candidate without relying on object identity."""
+    index = next(
+        (i for i, segment in enumerate(segments) if abs(segment.start - candidate.start) < 1e-6),
+        None,
+    )
+    if index is None:
+        return "", ""
+    before = segments[index - 1].text if index > 0 else ""
+    after = segments[index + 1].text if index + 1 < len(segments) else ""
+    return before, after
+
+
 def run_stage2(
     transcript_path: Path,
     artifacts_dir: Path,
@@ -91,17 +103,17 @@ def run_stage2(
     semantic_judge = judge or CandidateSemanticJudge()
     judgments: dict[str, CandidateJudgment] = {}
 
-    segment_index = {id(segment): i for i, segment in enumerate(segments)}
     for candidate in candidates_for_judge:
-        index = segment_index.get(id(candidate.segment), -1)
-        before = segments[index - 1].text if index > 0 else ""
-        after = segments[index + 1].text if 0 <= index + 1 < len(segments) else ""
-        judgments[candidate.candidate_id] = semantic_judge.evaluate(candidate, before=before, after=after)
+        before, after = _context_for_candidate(candidate, segments)
+        judgments[candidate.candidate_id] = semantic_judge.evaluate(
+            candidate, before=before, after=after
+        )
 
     fingerprint = config_fingerprint(
         transcript_path.stat().st_mtime_ns,
         transcript_path.stat().st_size,
         max_judge_candidates,
+        max_results,
         rank_config,
         getattr(semantic_judge, "config", None),
     )
