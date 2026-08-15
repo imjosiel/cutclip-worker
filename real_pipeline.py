@@ -45,17 +45,20 @@ def run_real_ai_pipeline(video_path_str: str, target_cuts: int, progress_callbac
     transcript_path = artifacts_dir / "transcript.json"
 
     progress_callback(JobStatusEnum.TRANSCRIBING, 40.0)
+    # Judge a substantially larger pool than the requested export count. The
+    # semantic ranker then returns the best N, rather than stopping at N*3.
+    judge_budget = max(24, min(100, target_cuts * 5))
     stats = run_stage2(
         transcript_path,
         artifacts_dir,
         video_path=video_path,
-        max_judge_candidates=max(8, min(30, target_cuts * 3)),
+        max_judge_candidates=judge_budget,
         max_results=max(1, target_cuts),
     )
     ranked_path = artifacts_dir / "ranked_candidates.json"
     candidates = _engine_candidates(ranked_path)
     if not candidates:
-        raise RuntimeError(f"Stage 2 selected no clip-worthy candidates (generated={stats['candidates']}, judged={stats['judged']})")
+        raise RuntimeError(f"Stage 2 selected no candidates (generated={stats['candidates']}, judged={stats['judged']})")
 
     progress_callback(JobStatusEnum.TRACKING, 60.0)
     try:
