@@ -39,8 +39,16 @@ def _find_font(font_name: str) -> str | None:
     return None
 
 
+def _ass_alignment(anchor: str) -> int:
+    return {
+        "bottom-left": 1, "bottom-center": 2, "bottom-right": 3,
+        "center-left": 4, "center": 5, "center-right": 6,
+        "top-left": 7, "top-center": 8, "top-right": 9,
+    }.get(anchor, 5)
+
+
 def write_ass(words: Sequence[Word], clip_start: float, clip_end: float, path: Path, *, style: CompositionStyle | dict | None = None) -> None:
-    """Recovered OpusClip-like captions: phrase stays visible while active word highlights green."""
+    """Phrase captions with active-word highlighting at a user-configured normalized position."""
     config = style if isinstance(style, CompositionStyle) else composition_style_from_dict(style)
     s = config.caption
     lines = [
@@ -48,9 +56,12 @@ def write_ass(words: Sequence[Word], clip_start: float, clip_end: float, path: P
         "ScaledBorderAndShadow: yes", "PlayResX: 1080", "PlayResY: 1920", "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: CutClip,{s.font},{s.font_size},{s.primary_color},{s.active_color},{s.outline_color},{s.background_color},{-1 if s.bold else 0},0,0,0,100,100,0,0,1,{s.outline},{s.shadow},2,40,40,{s.margin_v},1",
+        f"Style: CutClip,{s.font},{s.font_size},{s.primary_color},{s.active_color},{s.outline_color},{s.background_color},{-1 if s.bold else 0},0,0,0,100,100,0,0,1,{s.outline},{s.shadow},{_ass_alignment(s.position.anchor)},40,40,{s.margin_v},1",
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
+    if not s.enabled:
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return
     visible = [w for w in words if min(w.end, clip_end) > max(w.start, clip_start) and w.text.strip()]
     events: list[tuple[float, float, str]] = []
     chunk_size = max(1, int(s.words_per_phrase))
@@ -74,7 +85,9 @@ def write_ass(words: Sequence[Word], clip_start: float, clip_end: float, path: P
                 phrase = " ".join(formatted[:middle]) + r"\N" + " ".join(formatted[middle:])
             else:
                 phrase = " ".join(formatted) + r"\N "
-            events.append((start, end, f"{{\\pos({s.position_x},{s.position_y})}}{phrase}"))
+            x = s.position_x
+            y = s.position_y
+            events.append((start, end, f"{{\\pos({x},{y})}}{phrase}"))
     events.sort(key=lambda item: item[0])
     for index, (start, end, text) in enumerate(events):
         if index + 1 < len(events):
@@ -84,8 +97,14 @@ def write_ass(words: Sequence[Word], clip_start: float, clip_end: float, path: P
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _anchor_factors(anchor: str) -> tuple[float, float]:
+    horizontal = 0.0 if anchor.endswith("left") else 1.0 if anchor.endswith("right") else 0.5
+    vertical = 0.0 if anchor.startswith("top") else 1.0 if anchor.startswith("bottom") else 0.5
+    return horizontal, vertical
+
+
 def generate_title_mask(title: str, output_path: Path, *, style: CompositionStyle | dict | None = None, width: int = 1080, height: int = 1920) -> Path:
-    """Recovered title card: opaque rounded panel with transparent letters revealing the video below."""
+    """Create the rounded title panel with transparent text revealing the video below."""
     config = style if isinstance(style, CompositionStyle) else composition_style_from_dict(style)
     s = config.title
     clean = re.sub(r"[^\w\s\-\,\.\!\?]", "", title or "").strip()
@@ -113,14 +132,17 @@ def generate_title_mask(title: str, output_path: Path, *, style: CompositionStyl
     box_w = min(s.max_width, max(widths, default=400) + s.box_padding_x * 2)
     total_h = sum(heights) + max(0, len(lines) - 1) * s.line_spacing
     box_h = total_h + s.box_padding_y * 2
-    bx1 = (width - box_w) // 2; by1 = int((height - box_h) * s.position_y)
+    hx, vy = _anchor_factors(s.position.anchor)
+    bx1 = int(width * s.position.x - box_w * hx)
+    by1 = int(height * s.position.y - box_h * vy)
+    bx1 = max(0, min(width - box_w, bx1)); by1 = max(0, min(height - box_h, by1))
     bx2, by2 = bx1 + box_w, by1 + box_h
     draw.rounded_rectangle([bx1, by1, bx2, by2], radius=s.corner_radius, fill=s.box_color)
     y = by1 + s.box_padding_y
     for idx, line in enumerate(lines):
         lw = widths[idx]
         fill = (0, 0, 0, 0) if s.video_through_text else (0, 0, 0, 255)
-        draw.text(((width - lw) // 2, y), line, font=font, fill=fill)
+        draw.text((bx1 + (box_w - lw) // 2, y), line, font=font, fill=fill)
         y += heights[idx] + s.line_spacing
     image.save(output_path)
     return output_path
