@@ -1,50 +1,57 @@
 from __future__ import annotations
 
 import json
-import os
-import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
 from .domain import Candidate, CandidateJudgment
+from .llm import LLMConfig, OpenAICompatibleLLM
 
 
 @dataclass(frozen=True)
 class JudgeConfig:
     base_url: str = "http://localhost:11434/v1"
-    model: str = "qwen2.5:7b-instruct"
+    model: str = "nemotron-3.5-lightning:30b-a3b"
+    api_key: str = ""
     timeout_seconds: float = 120.0
+
+    @classmethod
+    def from_env(cls) -> "JudgeConfig":
+        config = LLMConfig.from_env()
+        return cls(
+            base_url=config.base_url,
+            model=config.model,
+            api_key=config.api_key,
+            timeout_seconds=config.timeout_seconds,
+        )
 
 
 class CandidateSemanticJudge:
     """LLM-only semantic evaluation. It never decides crop, captions or rendering."""
 
     def __init__(self, config: JudgeConfig | None = None):
-        self.config = config or JudgeConfig(
-            base_url=os.getenv("LLM_BASE_URL", "http://localhost:11434/v1"),
-            model=os.getenv("LLM_MODEL", "qwen2.5:7b-instruct"),
-            timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "120")),
+        self.config = config or JudgeConfig.from_env()
+        self.llm = OpenAICompatibleLLM(
+            LLMConfig(
+                base_url=self.config.base_url,
+                model=self.config.model,
+                api_key=self.config.api_key,
+                timeout_seconds=self.config.timeout_seconds,
+            )
         )
 
     def evaluate(self, candidate: Candidate, before: str = "", after: str = "") -> CandidateJudgment:
         prompt = self._prompt(candidate, before, after)
-        payload = {
-            "model": self.config.model,
-            "temperature": 0,
-            "messages": [
-                {"role": "system", "content": "You judge whether spoken video segments work as standalone short clips. Return JSON only."},
+        content = self.llm.chat(
+            [
+                {
+                    "role": "system",
+                    "content": "You judge whether spoken video segments work as standalone short clips. Return JSON only.",
+                },
                 {"role": "user", "content": prompt},
             ],
-        }
-        request = urllib.request.Request(
-            self.config.base_url.rstrip("/") + "/chat/completions",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+            temperature=0,
         )
-        with urllib.request.urlopen(request, timeout=self.config.timeout_seconds) as response:
-            result = json.loads(response.read().decode("utf-8"))
-        content = result["choices"][0]["message"]["content"]
         data = self._parse_json(content)
         return CandidateJudgment(
             candidate_id=candidate.candidate_id,
