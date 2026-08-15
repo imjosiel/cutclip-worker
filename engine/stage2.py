@@ -92,6 +92,84 @@ def _expand_candidate(candidate: Candidate, segments: list[ClipSegment], *, befo
     return replace(candidate, segment=ClipSegment(start=selected[0].start, end=selected[-1].end, words=words))
 
 
+def _apply_moment_boundaries(
+    candidates: list[Candidate], moment_results: dict[str, dict[str, Any]], video_duration: float,
+    *, min_seconds: float = 10.0, max_seconds: float = 75.0,
+) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
+    """Turn MomentJudge boundary offsets into actual candidate boundaries.
+
+    Start offsets are relative to the candidate start (negative = earlier).
+    End offsets are relative to the candidate end (positive = later).
+    The result is clamped to the source video and bounded to sane clip lengths.
+    """
+    updated: list[Candidate] = []
+    enriched_results: dict[str, dict[str, Any]] = {}
+    for candidate in candidates:
+        result = moment_results.get(candidate.candidate_id)
+        if not result:
+            updated.append(candidate)
+            continue
+
+        original_start = candidate.start
+        original_end = candidate.end
+        try:
+            start_offset = float(result.get("recommended_start_offset", 0.0))
+            end_offset = float(result.get("recommended_end_offset", 0.0))
+        except (TypeError, ValueError):
+            start_offset = 0.0
+            end_offset = 0.0
+
+        # Keep an LLM from accidentally turning an offset into an enormous seek.
+        start_offset = max(-30.0, min(15.0, start_offset))
+        end_offset = max(-15.0, min(30.0, end_offset))
+        start = max(0.0, original_start + start_offset)
+        end = min(video_duration if video_duration > 0 else float("inf"), original_end + end_offset)
+
+        if end <= start:
+            start, end = original_start, original_end
+
+        duration = end - start
+        if duration > max_seconds:
+            # Preserve the moment's center rather than arbitrarily trimming one side.
+            center = (start + end) / 2.0
+            start = max(0.0, center - max_seconds / 2.0)
+            end = start + max_seconds
+            if video_duration > 0 and end > video_duration:
+                end = video_duration
+                start = max(0.0, end - max_seconds)
+        elif duration < min_seconds:
+            # Expand around the recommended window, preferring the side that has room.
+            needed = min_seconds - duration
+            before_room = start
+            after_room = (video_duration - end) if video_duration > 0 else needed
+            before_add = min(needed / 2.0, before_room)
+            after_add = min(needed - before_add, after_room)
+            start -= before_add
+            end += after_add
+            remaining = min_seconds - (end - start)
+            if remaining > 1e-6 and start > 0:
+                add = min(remaining, start)
+                start -= add
+                remaining -= add
+            if remaining > 1e-6 and video_duration > 0:
+                end = min(video_duration, end + remaining)
+
+        words = tuple(word for word in candidate.segment.words if word.end > start and word.start < end)
+        adjusted = replace(candidate, segment=ClipSegment(start=start, end=end, words=words))
+        updated.append(adjusted)
+
+        enriched_results[candidate.candidate_id] = {
+            **result,
+            "original_start": original_start,
+            "original_end": original_end,
+            "applied_start": start,
+            "applied_end": end,
+            "applied_duration": adjusted.duration,
+        }
+
+    return updated, enriched_results
+
+
 def _apply_visual_reasoning(video_path: Path | None, candidates: list[Candidate], artifacts_dir: Path) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
     config = VisionJudgeConfig.from_env()
     if video_path is None or config is None:
@@ -229,12 +307,15 @@ def run_stage2(
             judgments[candidate.candidate_id] = _visual_judgment(candidate, visual)
 
     moment_results = _apply_moment_reasoning(final_candidates, judgments, visual_results, segments, artifacts_dir)
+    final_candidates, moment_results = _apply_moment_boundaries(final_candidates, moment_results, video_duration)
+    write_json(artifacts_dir / "moment_judgments.json", {"version": 2, "enabled": bool(moment_results), "model": MomentJudgeConfig.from_env().model if MomentJudgeConfig.from_env() else "", "results": [{"candidate_id": candidate_id, **result} for candidate_id, result in moment_results.items()]})
+
     fingerprint = config_fingerprint(
         transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size, max_judge_candidates, max_results, rank_config,
         getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(), MomentJudgeConfig.from_env(),
-        "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v1",
+        "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v2", "moment-boundaries-v1",
     )
-    write_json(artifacts_dir / "candidate_judgments.json", {"version": 7, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
+    write_json(artifacts_dir / "candidate_judgments.json", {"version": 8, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
 
     ranked = rank_candidates(final_candidates, judgments, config=rank_config, max_results=max_results)
     ranked_payload = []
@@ -245,5 +326,5 @@ def run_stage2(
             "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]),
             "moment_type": moment_results.get(candidate.candidate_id, {}).get("moment_type", ""),
         })
-    write_json(artifacts_dir / "ranked_candidates.json", {"version": 7, "fingerprint": fingerprint, "results": ranked_payload})
+    write_json(artifacts_dir / "ranked_candidates.json", {"version": 8, "fingerprint": fingerprint, "results": ranked_payload})
     return {"candidates": len(candidates), "semantic_candidates": len(semantic_candidates), "visual_candidates": len(visual_candidates), "audio_candidates": len(audio_candidates), "judged": len(judgments), "moment_judged": len(moment_results), "ranked": len(ranked)}
