@@ -78,9 +78,9 @@ def render_vertical_clip(
     encoder: str = "h264_nvenc",
 ) -> None:
     duration = max(0.01, end - start)
+    # Keep the crop width even so the result is valid for common hardware encoders.
     # Escape the comma because this expression is parsed by FFmpeg's filtergraph parser.
-    # Without the escape, min(iw,ih*9/16) is interpreted as a new filter argument/filter.
-    crop_width = r"min(iw\,ih*9/16)"
+    crop_width = r"trunc(min(iw\,ih*9/16)/2)*2"
     if camera:
         x_expr = _camera_x_expression(camera, start, crop_width)
         vf = f"crop={crop_width}:ih:{x_expr}:0,scale={width}:{height}"
