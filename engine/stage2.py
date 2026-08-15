@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from .media_index import annotate_candidate_features, build_media_index
 from .ranking import RankConfig, rank_candidates
 from .segmentation import segment_words
 from .transcript import load_words
+from .vision_judge import CandidateVisionJudge, VisionJudgeConfig
 
 
 def _word_payload(word) -> dict[str, Any]:
@@ -41,7 +43,7 @@ def _cheap_score(candidate: Candidate) -> float:
     asr_confidence = sum(confidence_values) / len(confidence_values) if confidence_values else 1.0
     duration_bonus = 1.0 if 20.0 <= candidate.duration <= 70.0 else 0.6
     word_density = min(1.0, len(candidate.segment.words) / 90.0)
-    return 0.40 * asr_confidence + 0.30 * duration_bonus + 0.20 * word_density + 0.10 * candidate.features.get("visual_motion_peak", 0.0)
+    return 0.35 * asr_confidence + 0.25 * duration_bonus + 0.20 * word_density + 0.20 * candidate.features.get("visual_motion_peak", 0.0)
 
 
 def _segment_index(candidate: Candidate, segments: list[ClipSegment]) -> int | None:
@@ -74,6 +76,37 @@ def _expand_candidate(candidate: Candidate, segments: list[ClipSegment], *, befo
         return candidate
     words = tuple(word for segment in selected for word in segment.words)
     return replace(candidate, segment=ClipSegment(start=selected[0].start, end=selected[-1].end, words=words))
+
+
+def _apply_visual_reasoning(video_path: Path | None, candidates: list[Candidate], artifacts_dir: Path) -> list[Candidate]:
+    config = VisionJudgeConfig.from_env()
+    if video_path is None or config is None:
+        write_json(artifacts_dir / "visual_judgments.json", {"version": 1, "enabled": False, "results": []})
+        return candidates
+
+    judge = CandidateVisionJudge(config)
+    limit = max(1, int(os.getenv("VISION_LLM_MAX_CANDIDATES", "12")))
+    results: list[dict[str, Any]] = []
+    enriched: list[Candidate] = []
+    for candidate in candidates[:limit]:
+        try:
+            result = judge.evaluate(video_path, candidate)
+        except Exception as exc:
+            result = {"visual_event_score": 0.5, "confidence": 0.0, "error": str(exc), "model": config.model}
+        features = dict(candidate.features)
+        features["visual_event_score"] = float(result.get("visual_event_score", 0.5))
+        features["visual_reasoning_confidence"] = float(result.get("confidence", 0.0))
+        enriched.append(replace(candidate, features=features))
+        results.append({"candidate_id": candidate.candidate_id, **result})
+
+    enriched.extend(candidates[limit:])
+    write_json(artifacts_dir / "visual_judgments.json", {
+        "version": 1,
+        "enabled": True,
+        "model": config.model,
+        "results": results,
+    })
+    return enriched
 
 
 def run_stage2(
@@ -119,12 +152,15 @@ def run_stage2(
             judgments[candidate.candidate_id] = first
         final_candidates.append(candidate)
 
+    final_candidates = _apply_visual_reasoning(video_path, final_candidates, artifacts_dir)
+
     fingerprint = config_fingerprint(
         transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size,
         max_judge_candidates, max_results, rank_config,
-        getattr(semantic_judge, "config", None), "context-expansion-v1", "media-index-v1",
+        getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(),
+        "context-expansion-v1", "media-index-v1", "vision-reasoning-v1",
     )
-    write_json(artifacts_dir / "candidate_judgments.json", {"version": 2, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
+    write_json(artifacts_dir / "candidate_judgments.json", {"version": 3, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
 
     ranked = rank_candidates(final_candidates, judgments, config=rank_config, max_results=max_results)
     ranked_payload = []
@@ -134,5 +170,5 @@ def run_stage2(
             "text": candidate.segment.text, "words": [_word_payload(word) for word in candidate.segment.words], "features": candidate.features,
             "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]),
         })
-    write_json(artifacts_dir / "ranked_candidates.json", {"version": 2, "fingerprint": fingerprint, "results": ranked_payload})
+    write_json(artifacts_dir / "ranked_candidates.json", {"version": 3, "fingerprint": fingerprint, "results": ranked_payload})
     return {"candidates": len(candidates), "judged": len(judgments), "ranked": len(ranked)}
