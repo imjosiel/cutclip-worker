@@ -38,8 +38,24 @@ def _judgment_payload(judgment: CandidateJudgment) -> dict[str, Any]:
     }
 
 
+def _neutral_visual_judgment(candidate: Candidate) -> CandidateJudgment:
+    return CandidateJudgment(
+        candidate_id=candidate.candidate_id,
+        clip_worthy=True,
+        hook=0.5,
+        context_independence=0.5,
+        coherence=0.5,
+        substance=0.5,
+        payoff=0.5,
+        confidence=0.25,
+        reason="Visual-only candidate; semantic scoring deferred to visual reasoning.",
+        title="",
+        model="visual-discovery",
+        raw={"visual_only": True},
+    )
+
+
 def _cheap_score(candidate: Candidate) -> float:
-    """Cheap narrowing signal; deliberately not a content-quality score."""
     confidence_values = [w.confidence for w in candidate.segment.words if w.confidence is not None]
     asr_confidence = sum(confidence_values) / len(confidence_values) if confidence_values else 1.0
     duration_bonus = 1.0 if 20.0 <= candidate.duration <= 70.0 else 0.6
@@ -143,9 +159,10 @@ def run_stage2(
     judgments: dict[str, CandidateJudgment] = {}
 
     for original in candidates_for_judge:
-        # Visual-only candidates have no transcript context. The semantic judge
-        # can still evaluate the empty transcript, but their visual evidence is
-        # subsequently handled by the VLM.
+        if original.features.get("visual_discovery", 0.0) > 0.0 and not original.segment.words:
+            final_candidates.append(original)
+            judgments[original.candidate_id] = _neutral_visual_judgment(original)
+            continue
         before, after = _context_for_candidate(original, segments)
         first = semantic_judge.evaluate(original, before=before, after=after)
         candidate = _expand_candidate(original, segments, before=first.needs_before, after=first.needs_after)
