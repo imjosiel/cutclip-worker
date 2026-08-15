@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,47 +14,22 @@ from .transcript import load_words
 
 
 def _word_payload(word) -> dict[str, Any]:
-    return {
-        "text": word.text,
-        "start": word.start,
-        "end": word.end,
-        "confidence": word.confidence,
-    }
+    return {"text": word.text, "start": word.start, "end": word.end, "confidence": word.confidence}
 
 
 def _segment_payload(segment: ClipSegment) -> dict[str, Any]:
-    return {
-        "start": segment.start,
-        "end": segment.end,
-        "duration": segment.duration,
-        "text": segment.text,
-        "words": [_word_payload(word) for word in segment.words],
-    }
+    return {"start": segment.start, "end": segment.end, "duration": segment.duration, "text": segment.text, "words": [_word_payload(word) for word in segment.words]}
 
 
 def _candidate_payload(candidate: Candidate) -> dict[str, Any]:
-    return {
-        "candidate_id": candidate.candidate_id,
-        "start": candidate.start,
-        "end": candidate.end,
-        "duration": candidate.duration,
-        "text": candidate.segment.text,
-        "features": candidate.features,
-        "words": [_word_payload(word) for word in candidate.segment.words],
-    }
+    return {"candidate_id": candidate.candidate_id, "start": candidate.start, "end": candidate.end, "duration": candidate.duration, "text": candidate.segment.text, "features": candidate.features, "words": [_word_payload(word) for word in candidate.segment.words]}
 
 
 def _judgment_payload(judgment: CandidateJudgment) -> dict[str, Any]:
     return {
         "candidate_id": judgment.candidate_id,
         "is_clip_worthy": judgment.clip_worthy,
-        "scores": {
-            "hook": judgment.hook,
-            "context_independence": judgment.context_independence,
-            "coherence": judgment.coherence,
-            "substance": judgment.substance,
-            "payoff": judgment.payoff,
-        },
+        "scores": {"hook": judgment.hook, "context_independence": judgment.context_independence, "coherence": judgment.coherence, "substance": judgment.substance, "payoff": judgment.payoff},
         "confidence": judgment.confidence,
         "needs_more_context_before": judgment.needs_before,
         "needs_more_context_after": judgment.needs_after,
@@ -65,7 +41,7 @@ def _judgment_payload(judgment: CandidateJudgment) -> dict[str, Any]:
 
 
 def _cheap_score(candidate: Candidate) -> float:
-    """Cheap deterministic narrowing signal; deliberately not a content-quality score."""
+    """Cheap narrowing signal; deliberately not a content-quality score."""
     confidence_values = [w.confidence for w in candidate.segment.words if w.confidence is not None]
     asr_confidence = sum(confidence_values) / len(confidence_values) if confidence_values else 1.0
     duration_bonus = 1.0 if 20.0 <= candidate.duration <= 70.0 else 0.6
@@ -73,16 +49,37 @@ def _cheap_score(candidate: Candidate) -> float:
     return 0.45 * asr_confidence + 0.35 * duration_bonus + 0.20 * word_density
 
 
+def _segment_index(candidate: Candidate, segments: list[ClipSegment]) -> int | None:
+    return next((i for i, segment in enumerate(segments) if abs(segment.start - candidate.start) < 1e-6), None)
+
+
 def _context_for_candidate(candidate: Candidate, segments: list[ClipSegment]) -> tuple[str, str]:
-    index = next(
-        (i for i, segment in enumerate(segments) if abs(segment.start - candidate.start) < 1e-6),
-        None,
-    )
+    index = _segment_index(candidate, segments)
     if index is None:
         return "", ""
     before = segments[index - 1].text if index > 0 else ""
     after = segments[index + 1].text if index + 1 < len(segments) else ""
     return before, after
+
+
+def _expand_candidate(candidate: Candidate, segments: list[ClipSegment], *, before: bool, after: bool, max_seconds: float = 12.0) -> Candidate:
+    """Expand once into adjacent semantic segments when the judge says context is missing."""
+    index = _segment_index(candidate, segments)
+    if index is None:
+        return candidate
+    selected = [candidate.segment]
+    if before and index > 0:
+        previous = segments[index - 1]
+        if candidate.start - previous.start <= max_seconds:
+            selected.insert(0, previous)
+    if after and index + 1 < len(segments):
+        following = segments[index + 1]
+        if following.end - candidate.end <= max_seconds:
+            selected.append(following)
+    if len(selected) == 1:
+        return candidate
+    words = tuple(word for segment in selected for word in segment.words)
+    return replace(candidate, segment=ClipSegment(start=selected[0].start, end=selected[-1].end, words=words))
 
 
 def run_stage2(
@@ -94,69 +91,46 @@ def run_stage2(
     judge: CandidateSemanticJudge | None = None,
     rank_config: RankConfig = RankConfig(),
 ) -> dict[str, Any]:
-    """Run semantic candidate selection and persist every intermediate decision."""
+    """Run semantic candidate selection, context expansion and ranking."""
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     words = load_words(transcript_path)
     segments = segment_words(words)
     candidates = generate_candidates(segments)
 
-    write_json(artifacts_dir / "segments.json", {
-        "version": 1,
-        "segments": [_segment_payload(s) for s in segments],
-    })
-    write_json(artifacts_dir / "candidates.json", {
-        "version": 1,
-        "candidates": [_candidate_payload(c) for c in candidates],
-    })
+    write_json(artifacts_dir / "segments.json", {"version": 1, "segments": [_segment_payload(s) for s in segments]})
+    write_json(artifacts_dir / "candidates.json", {"version": 1, "candidates": [_candidate_payload(c) for c in candidates]})
 
     candidates_for_judge = sorted(candidates, key=_cheap_score, reverse=True)[:max_judge_candidates]
     semantic_judge = judge or CandidateSemanticJudge()
+    final_candidates: list[Candidate] = []
     judgments: dict[str, CandidateJudgment] = {}
 
-    for candidate in candidates_for_judge:
-        before, after = _context_for_candidate(candidate, segments)
-        judgments[candidate.candidate_id] = semantic_judge.evaluate(
-            candidate, before=before, after=after
-        )
+    for original in candidates_for_judge:
+        before, after = _context_for_candidate(original, segments)
+        first = semantic_judge.evaluate(original, before=before, after=after)
+        candidate = _expand_candidate(original, segments, before=first.needs_before, after=first.needs_after)
+        if candidate.start != original.start or candidate.end != original.end:
+            expanded_before, expanded_after = _context_for_candidate(candidate, segments)
+            second = semantic_judge.evaluate(candidate, before=expanded_before, after=expanded_after)
+            judgments[candidate.candidate_id] = second
+        else:
+            judgments[candidate.candidate_id] = first
+        final_candidates.append(candidate)
 
     fingerprint = config_fingerprint(
-        transcript_path.stat().st_mtime_ns,
-        transcript_path.stat().st_size,
-        max_judge_candidates,
-        max_results,
-        rank_config,
-        getattr(semantic_judge, "config", None),
+        transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size,
+        max_judge_candidates, max_results, rank_config,
+        getattr(semantic_judge, "config", None), "context-expansion-v1",
     )
-    write_json(artifacts_dir / "candidate_judgments.json", {
-        "version": 1,
-        "fingerprint": fingerprint,
-        "judgments": [_judgment_payload(j) for j in judgments.values()],
-    })
+    write_json(artifacts_dir / "candidate_judgments.json", {"version": 2, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
 
-    ranked = rank_candidates(
-        candidates_for_judge,
-        judgments,
-        config=rank_config,
-        max_results=max_results,
-    )
+    ranked = rank_candidates(final_candidates, judgments, config=rank_config, max_results=max_results)
     ranked_payload = []
     for rank, (candidate, quality) in enumerate(ranked, start=1):
         ranked_payload.append({
-            "rank": rank,
-            "candidate_id": candidate.candidate_id,
-            "start": candidate.start,
-            "end": candidate.end,
-            "duration": candidate.duration,
-            "text": candidate.segment.text,
-            "words": [_word_payload(word) for word in candidate.segment.words],
-            "quality_score": quality.value,
-            "score_components": quality.components,
-            "judgment": _judgment_payload(judgments[candidate.candidate_id]),
+            "rank": rank, "candidate_id": candidate.candidate_id, "start": candidate.start, "end": candidate.end,
+            "duration": candidate.duration, "text": candidate.segment.text, "words": [_word_payload(word) for word in candidate.segment.words],
+            "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]),
         })
-
-    write_json(artifacts_dir / "ranked_candidates.json", {
-        "version": 1,
-        "fingerprint": fingerprint,
-        "results": ranked_payload,
-    })
+    write_json(artifacts_dir / "ranked_candidates.json", {"version": 2, "fingerprint": fingerprint, "results": ranked_payload})
     return {"candidates": len(candidates), "judged": len(judgments), "ranked": len(ranked)}
