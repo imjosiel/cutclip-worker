@@ -1,8 +1,14 @@
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from typing import Any
+
+
+@dataclass(frozen=True)
+class PositionStyle:
+    x: float = 0.5
+    y: float = 0.72
+    anchor: str = "center"
 
 
 @dataclass(frozen=True)
@@ -17,12 +23,20 @@ class CaptionStyle:
     outline: int = 5
     shadow: int = 2
     bold: bool = True
-    position_x: int = 540
-    position_y: int = 1620
+    position: PositionStyle = field(default_factory=PositionStyle)
     margin_v: int = 260
     words_per_phrase: int = 4
     active_scale: int = 130
     uppercase: bool = True
+    enabled: bool = True
+
+    @property
+    def position_x(self) -> int:
+        return round(self.position.x * 1080)
+
+    @property
+    def position_y(self) -> int:
+        return round(self.position.y * 1920)
 
 
 @dataclass(frozen=True)
@@ -30,7 +44,7 @@ class TitleStyle:
     name: str = "masked"
     font: str = "Arial Black"
     font_size: int = 48
-    position_y: float = 0.50
+    position: PositionStyle = field(default_factory=lambda: PositionStyle(y=0.18))
     max_width: int = 800
     box_padding_x: int = 35
     box_padding_y: int = 25
@@ -38,11 +52,19 @@ class TitleStyle:
     corner_radius: int = 22
     duration: float = 3.5
     enabled: bool = True
-    mode: str = "all"  # all | top_n | none
+    mode: str = "all"
     top_n: int = 5
     uppercase: bool = True
     video_through_text: bool = True
     box_color: tuple[int, int, int, int] = (255, 255, 255, 255)
+
+    @property
+    def position_x(self) -> float:
+        return self.position.x
+
+    @property
+    def position_y(self) -> float:
+        return self.position.y
 
 
 @dataclass(frozen=True)
@@ -63,17 +85,30 @@ TITLE_PRESETS = {
 }
 
 
+def _position_from_dict(value: Any, default: PositionStyle) -> PositionStyle:
+    data = value if isinstance(value, dict) else {}
+    return PositionStyle(
+        x=float(data.get("x", default.x)),
+        y=float(data.get("y", default.y)),
+        anchor=str(data.get("anchor", default.anchor)),
+    )
+
+
 def composition_style_from_dict(value: dict[str, Any] | None) -> CompositionStyle:
     value = value or {}
-    caption_data = dict(value.get("caption") or {})
+    caption_data = dict(value.get("caption") or value.get("captions") or {})
     title_data = dict(value.get("title") or {})
     caption_preset = CAPTION_PRESETS.get(str(value.get("caption_preset", "cutclip-classic")), CAPTION_PRESETS["cutclip-classic"])
     title_preset = TITLE_PRESETS.get(str(value.get("title_preset", "masked")), TITLE_PRESETS["masked"])
-    title_data.setdefault("mode", os.getenv("CUTCLIP_TITLE_MODE", title_preset.mode))
-    try:
-        title_data.setdefault("top_n", int(os.getenv("CUTCLIP_TITLE_TOP_N", str(title_preset.top_n))))
-    except ValueError:
-        title_data.setdefault("top_n", title_preset.top_n)
+
+    caption_position = _position_from_dict(caption_data.pop("position", None), caption_preset.position)
+    title_position = _position_from_dict(title_data.pop("position", None), title_preset.position)
+    if "active_color" in caption_data:
+        hex_color = str(caption_data["active_color"]).lstrip("#")
+        if len(hex_color) == 6:
+            caption_data["active_color"] = f"&H00{hex_color[4:6]}{hex_color[2:4]}{hex_color[0:2]}"
+    caption_data["position"] = caption_position
+    title_data["position"] = title_position
     return CompositionStyle(
         caption=CaptionStyle(**{**caption_preset.__dict__, **caption_data}),
         title=TitleStyle(**{**title_preset.__dict__, **title_data}),
