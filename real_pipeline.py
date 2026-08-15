@@ -35,7 +35,7 @@ def run_real_ai_pipeline(video_path_str: str, target_cuts: int, progress_callbac
     video_path = Path(video_path_str)
     if not video_path.exists():
         raise FileNotFoundError(f"Source video does not exist: {video_path}")
-    output_dir = Path(os.getenv("OPUSCLIP_OUTPUT_DIR", "./outputs")).resolve()
+    output_dir = Path(os.getenv("CUTCLIP_OUTPUT_DIR", "./outputs")).resolve()
     artifacts_dir = output_dir / "artifacts" / video_path.stem
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
@@ -59,7 +59,7 @@ def run_real_ai_pipeline(video_path_str: str, target_cuts: int, progress_callbac
 
     progress_callback(JobStatusEnum.TRACKING, 60.0)
     try:
-        detector = YoloSubjectDetector(os.getenv("OPUSCLIP_VISION_MODEL", "yolov8n.pt"))
+        detector = YoloSubjectDetector(os.getenv("CUTCLIP_VISION_MODEL", "yolov8n.pt"))
     except Exception as exc:
         raise RuntimeError(f"Stage 3 vision detector initialization failed: {exc}") from exc
     vision = run_stage3_candidate_vision(video_path, candidates, artifacts_dir, detector)
