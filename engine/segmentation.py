@@ -19,22 +19,21 @@ def segment_words(
     start = words[0].start
 
     for word in words:
-        current.append(word)
-        next_gap = 0.0
-        # Boundary decisions are based only on observable timing here.
-        if len(current) >= 2:
-            next_gap = max(0.0, word.start - current[-2].end)
-
-        duration = word.end - start
-        boundary = (
-            next_gap >= pause_seconds and len(current) >= min_words
-        ) or duration >= max_segment_seconds
-
-        if boundary:
-            segments.append(ClipSegment(start=start, end=current[-1].end, words=tuple(current)))
-            current = []
-            if word is not words[-1]:
+        # A pause belongs to the boundary between the previous word and this word.
+        # Do not leak the first post-pause word into the previous segment.
+        if current:
+            gap = max(0.0, word.start - current[-1].end)
+            duration = current[-1].end - start
+            if gap >= pause_seconds and len(current) >= min_words:
+                segments.append(ClipSegment(start=start, end=current[-1].end, words=tuple(current)))
+                current = []
                 start = word.start
+            elif duration >= max_segment_seconds:
+                segments.append(ClipSegment(start=start, end=current[-1].end, words=tuple(current)))
+                current = []
+                start = word.start
+
+        current.append(word)
 
     if current:
         segments.append(ClipSegment(start=start, end=current[-1].end, words=tuple(current)))
