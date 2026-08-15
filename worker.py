@@ -46,7 +46,7 @@ def process_job(r: redis.Redis, job_payload: CreateJobPayload):
 
     try:
         cb = publish_progress_callback(r, job_id)
-        cuts = run_real_ai_pipeline(video_src, job_payload.target_cut_count, cb)
+        cuts = run_real_ai_pipeline(video_src, job_payload.target_cut_count, cb, style_config=job_payload.style_config)
 
         mp4_urls = [cut.get("mp4_url", "") for cut in cuts if cut.get("mp4_url")]
         xml_urls = [cut.get("xml_url", "") for cut in cuts if cut.get("xml_url")]
@@ -66,7 +66,7 @@ def process_job(r: redis.Redis, job_payload: CreateJobPayload):
 
 
 def main():
-    print("🚀 OpusClip GPU Worker ativo (YOLOv8 + Whisper CUDA).")
+    print("🚀 CutClip GPU Worker ativo (YOLOv8 + Whisper CUDA).")
     print(f"Escutando a fila '{QUEUE_NAME}' no Redis ({REDIS_HOST}:{REDIS_PORT})...")
 
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0)
