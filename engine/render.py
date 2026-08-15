@@ -56,9 +56,9 @@ def _camera_x_expression(camera: Sequence[CameraPoint], clip_start: float, crop_
         if t1 <= t0:
             continue
         center = f"({x0:.3f}+({x1:.3f}-{x0:.3f})*(t-{t0:.3f})/{t1-t0:.3f})"
-        expression = f"if(lt(t,{t1:.3f}),{center},{expression})"
+        expression = f"if(lt(t\\,{t1:.3f})\\,{center}\\,{expression})"
     crop_width = f"({crop_width_expr})"
-    return f"clip(({expression})-({crop_width})/2,0,iw-({crop_width}))"
+    return f"clip(({expression})-({crop_width})/2\\,0\\,iw-({crop_width}))"
 
 
 def render_vertical_clip(video_path: Path, output_path: Path, start: float, end: float, subtitle_path: Path | None = None, *, camera: Sequence[CameraPoint] | None = None, width: int = 1080, height: int = 1920, encoder: str = "h264_nvenc") -> None:
