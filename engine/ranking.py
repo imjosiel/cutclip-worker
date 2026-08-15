@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
 from .domain import Candidate, CandidateJudgment, DurationPreference, QualityScore
 
 
@@ -27,10 +28,6 @@ def score_candidate(candidate: Candidate, judgment: CandidateJudgment, config: R
         "substance": judgment.substance,
         "duration": config.duration_preference.score(candidate.duration),
     }
-    value = sum(
-        components["context_independence"] * config.context_independence,
-        # placeholder replaced below to keep each component explicit
-    )
     value = (
         components["context_independence"] * config.context_independence
         + components["payoff"] * config.payoff
