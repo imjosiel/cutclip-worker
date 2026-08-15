@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 
 from .domain import Candidate, ClipSegment
 
@@ -10,14 +11,29 @@ def _id(start: float, end: float, text: str) -> str:
     return hashlib.sha1(raw).hexdigest()[:12]
 
 
+def _float_env(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
 def generate_candidates(
     segments: list[ClipSegment],
     *,
-    min_duration: float = 18.0,
-    max_duration: float = 75.0,
+    min_duration: float | None = None,
+    max_duration: float | None = None,
     context_padding: float = 6.0,
 ) -> list[Candidate]:
-    """Build candidates around discourse units; duration is a soft preference, not a fixed window."""
+    """Build a broad candidate pool around discourse units.
+
+    Candidate generation is intentionally permissive: Stage 2 is responsible for
+    semantic scoring and ranking. This lets the local pipeline produce dozens of
+    ranked clips from a long sermon instead of stopping after a handful of
+    conservative candidates.
+    """
+    min_duration = _float_env("CUTCLIP_MIN_CANDIDATE_SECONDS", 12.0) if min_duration is None else min_duration
+    max_duration = _float_env("CUTCLIP_MAX_CANDIDATE_SECONDS", 90.0) if max_duration is None else max_duration
     candidates: list[Candidate] = []
     for i, segment in enumerate(segments):
         if segment.duration >= min_duration:
@@ -29,7 +45,6 @@ def generate_candidates(
                 )
             )
 
-        # Combine adjacent units when the individual unit is too short.
         if i + 1 < len(segments):
             nxt = segments[i + 1]
             combined_end = nxt.end
@@ -45,6 +60,5 @@ def generate_candidates(
                     )
                 )
 
-    # Keep candidate boundaries diverse; exact duplicates can occur from repeated passes.
     unique: dict[str, Candidate] = {c.candidate_id: c for c in candidates}
     return list(unique.values())
