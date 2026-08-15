@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,6 +38,8 @@ class TitleStyle:
     corner_radius: int = 22
     duration: float = 3.5
     enabled: bool = True
+    mode: str = "all"  # all | top_n | none
+    top_n: int = 5
     uppercase: bool = True
     video_through_text: bool = True
     box_color: tuple[int, int, int, int] = (255, 255, 255, 255)
@@ -66,6 +69,11 @@ def composition_style_from_dict(value: dict[str, Any] | None) -> CompositionStyl
     title_data = dict(value.get("title") or {})
     caption_preset = CAPTION_PRESETS.get(str(value.get("caption_preset", "cutclip-classic")), CAPTION_PRESETS["cutclip-classic"])
     title_preset = TITLE_PRESETS.get(str(value.get("title_preset", "masked")), TITLE_PRESETS["masked"])
+    title_data.setdefault("mode", os.getenv("CUTCLIP_TITLE_MODE", title_preset.mode))
+    try:
+        title_data.setdefault("top_n", int(os.getenv("CUTCLIP_TITLE_TOP_N", str(title_preset.top_n))))
+    except ValueError:
+        title_data.setdefault("top_n", title_preset.top_n)
     return CompositionStyle(
         caption=CaptionStyle(**{**caption_preset.__dict__, **caption_data}),
         title=TitleStyle(**{**title_preset.__dict__, **title_data}),
