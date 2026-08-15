@@ -11,7 +11,7 @@ from real_pipeline import run_real_ai_pipeline
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
-QUEUE_NAME = "opusclip:media_jobs"
+QUEUE_NAME = "cutclip:media_jobs"
 
 
 def publish_status(r: redis.Redis, job_id: str, status: JobStatusEnum, progress: float,
@@ -27,7 +27,7 @@ def publish_status(r: redis.Redis, job_id: str, status: JobStatusEnum, progress:
     )
     encoded = payload.model_dump_json()
     r.set(f"job:{job_id}:status", encoded)
-    r.publish(f"opusclip:events:{job_id}", encoded)
+    r.publish(f"cutclip:events:{job_id}", encoded)
     print(f"[Worker Job #{job_id}] Status: {status.value} | Progresso: {progress:.1f}%")
 
 
