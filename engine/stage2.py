@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .artifacts import config_fingerprint, write_json
+from .audio_events import discover_audio_candidates, merge_audio_candidates
 from .candidates import generate_candidates
 from .domain import Candidate, CandidateJudgment, ClipSegment
 from .judge import CandidateSemanticJudge
@@ -39,13 +40,11 @@ def _judgment_payload(judgment: CandidateJudgment) -> dict[str, Any]:
 
 
 def _visual_judgment(candidate: Candidate, visual: dict[str, Any]) -> CandidateJudgment:
-    event = float(visual.get("visual_event_score", candidate.features.get("visual_event_score", 0.5)))
+    event = float(visual.get("visual_event_score", candidate.features.get("visual_event_score", candidate.features.get("audio_event_score", 0.5))))
     intensity = float(visual.get("event_intensity", event))
     relevance = float(visual.get("narrative_relevance", event))
     payoff = float(visual.get("temporal_payoff", event))
     confidence = float(visual.get("confidence", 0.0))
-    # A visual-only event has no transcript evidence. Keep semantic dimensions
-    # conservative, but let the VLM's observed event quality drive the ranking.
     return CandidateJudgment(
         candidate_id=candidate.candidate_id,
         clip_worthy=event >= 0.35 or relevance >= 0.45,
@@ -68,7 +67,8 @@ def _cheap_score(candidate: Candidate) -> float:
     duration_bonus = 1.0 if 20.0 <= candidate.duration <= 70.0 else 0.6
     word_density = min(1.0, len(candidate.segment.words) / 90.0)
     visual_signal = max(candidate.features.get("visual_motion_peak", 0.0), candidate.features.get("visual_event_score", 0.0))
-    return 0.30 * asr_confidence + 0.20 * duration_bonus + 0.15 * word_density + 0.20 * visual_signal + 0.15 * candidate.features.get("audio_energy_peak", 0.0)
+    audio_signal = max(candidate.features.get("audio_energy_peak", 0.0), candidate.features.get("audio_event_score", 0.0))
+    return 0.25 * asr_confidence + 0.20 * duration_bonus + 0.15 * word_density + 0.20 * visual_signal + 0.20 * audio_signal
 
 
 def _segment_index(candidate: Candidate, segments: list[ClipSegment]) -> int | None:
@@ -106,13 +106,11 @@ def _expand_candidate(candidate: Candidate, segments: list[ClipSegment], *, befo
 def _apply_visual_reasoning(video_path: Path | None, candidates: list[Candidate], artifacts_dir: Path) -> tuple[list[Candidate], dict[str, dict[str, Any]]]:
     config = VisionJudgeConfig.from_env()
     if video_path is None or config is None:
-        write_json(artifacts_dir / "visual_judgments.json", {"version": 2, "enabled": False, "results": []})
+        write_json(artifacts_dir / "visual_judgments.json", {"version": 3, "enabled": False, "results": []})
         return candidates, {}
 
     judge = CandidateVisionJudge(config)
     limit = max(1, int(os.getenv("VISION_LLM_MAX_CANDIDATES", "12")))
-    # Evaluate the strongest cheap candidates first. Visual-only candidates are
-    # intentionally included even when they have no transcript.
     ordered = sorted(candidates, key=_cheap_score, reverse=True)
     results: list[dict[str, Any]] = []
     result_map: dict[str, dict[str, Any]] = {}
@@ -131,7 +129,7 @@ def _apply_visual_reasoning(video_path: Path | None, candidates: list[Candidate]
         results.append({"candidate_id": candidate.candidate_id, **result})
 
     enriched = [enriched_by_id[candidate.candidate_id] for candidate in candidates]
-    write_json(artifacts_dir / "visual_judgments.json", {"version": 2, "enabled": True, "model": config.model, "results": results})
+    write_json(artifacts_dir / "visual_judgments.json", {"version": 3, "enabled": True, "model": config.model, "results": results})
     return enriched, result_map
 
 
@@ -152,18 +150,27 @@ def run_stage2(
     semantic_candidates = generate_candidates(segments)
 
     visual_candidates: list[Candidate] = []
+    audio_candidates: list[Candidate] = []
+    media_samples = []
+    video_duration = 0.0
     if video_path is not None:
         media_samples = build_media_index(video_path, artifacts_dir / "media_index.json")
+        if media_samples:
+            video_duration = max(sample.timestamp for sample in media_samples) + 1.0
         semantic_candidates = [annotate_candidate_features(candidate, media_samples) for candidate in semantic_candidates]
         if os.getenv("VISUAL_DISCOVERY_ENABLED", "1").lower() not in {"0", "false", "no"}:
             visual_candidates = discover_visual_candidates(video_path, max_candidates=max(8, max_judge_candidates))
+        if os.getenv("AUDIO_DISCOVERY_ENABLED", "1").lower() not in {"0", "false", "no"}:
+            audio_candidates = discover_audio_candidates(media_samples, duration=video_duration, max_candidates=max(8, max_judge_candidates))
     else:
         write_json(artifacts_dir / "media_index.json", {"version": 1, "samples": []})
 
     candidates = merge_visual_candidates(semantic_candidates, visual_candidates)
+    candidates = merge_audio_candidates(candidates, audio_candidates)
     write_json(artifacts_dir / "segments.json", {"version": 1, "segments": [_segment_payload(s) for s in segments]})
-    write_json(artifacts_dir / "candidates.json", {"version": 4, "candidates": [_candidate_payload(c) for c in candidates]})
+    write_json(artifacts_dir / "candidates.json", {"version": 5, "candidates": [_candidate_payload(c) for c in candidates]})
     write_json(artifacts_dir / "visual_candidates.json", {"version": 1, "count": len(visual_candidates), "candidates": [_candidate_payload(c) for c in visual_candidates]})
+    write_json(artifacts_dir / "audio_candidates.json", {"version": 1, "count": len(audio_candidates), "candidates": [_candidate_payload(c) for c in audio_candidates]})
 
     candidates_for_judge = sorted(candidates, key=_cheap_score, reverse=True)[:max_judge_candidates]
     semantic_judge = judge or CandidateSemanticJudge()
@@ -171,7 +178,7 @@ def run_stage2(
     judgments: dict[str, CandidateJudgment] = {}
 
     for original in candidates_for_judge:
-        if original.features.get("visual_discovery", 0.0) > 0.0 and not original.segment.words:
+        if (original.features.get("visual_discovery", 0.0) > 0.0 or original.features.get("audio_discovery", 0.0) > 0.0) and not original.segment.words:
             final_candidates.append(original)
             continue
         before, after = _context_for_candidate(original, segments)
@@ -198,9 +205,9 @@ def run_stage2(
         transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size,
         max_judge_candidates, max_results, rank_config,
         getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(),
-        "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v2",
+        "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1",
     )
-    write_json(artifacts_dir / "candidate_judgments.json", {"version": 5, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
+    write_json(artifacts_dir / "candidate_judgments.json", {"version": 6, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
 
     ranked = rank_candidates(final_candidates, judgments, config=rank_config, max_results=max_results)
     ranked_payload = []
@@ -210,5 +217,5 @@ def run_stage2(
             "text": candidate.segment.text, "words": [_word_payload(word) for word in candidate.segment.words], "features": candidate.features,
             "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]),
         })
-    write_json(artifacts_dir / "ranked_candidates.json", {"version": 5, "fingerprint": fingerprint, "results": ranked_payload})
-    return {"candidates": len(candidates), "semantic_candidates": len(semantic_candidates), "visual_candidates": len(visual_candidates), "judged": len(judgments), "ranked": len(ranked)}
+    write_json(artifacts_dir / "ranked_candidates.json", {"version": 6, "fingerprint": fingerprint, "results": ranked_payload})
+    return {"candidates": len(candidates), "semantic_candidates": len(semantic_candidates), "visual_candidates": len(visual_candidates), "audio_candidates": len(audio_candidates), "judged": len(judgments), "ranked": len(ranked)}
