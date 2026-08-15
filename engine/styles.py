@@ -58,14 +58,6 @@ class TitleStyle:
     video_through_text: bool = True
     box_color: tuple[int, int, int, int] = (255, 255, 255, 255)
 
-    @property
-    def position_x(self) -> float:
-        return self.position.x
-
-    @property
-    def position_y(self) -> float:
-        return self.position.y
-
 
 @dataclass(frozen=True)
 class CompositionStyle:
@@ -75,7 +67,7 @@ class CompositionStyle:
 
 CAPTION_PRESETS = {
     "cutclip-classic": CaptionStyle(),
-    "clean": CaptionStyle(name="clean", font="Arial", font_size=64, active_color="&H00FFFFFF", outline=3, shadow=0, position_y=1660, margin_v=220),
+    "clean": CaptionStyle(name="clean", font="Arial", font_size=64, active_color="&H00FFFFFF", outline=3, shadow=0, position=PositionStyle(y=1660 / 1920), margin_v=220),
     "highlight": CaptionStyle(name="highlight", font="Arial Black", font_size=74, active_color="&H0000FFFF", outline=5, active_scale=125),
 }
 
