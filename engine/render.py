@@ -45,10 +45,13 @@ def write_ass(words: Sequence[Word], clip_start: float, clip_end: float, path: P
 
 
 def _camera_x_expression(camera: Sequence[CameraPoint], clip_start: float, crop_width_expr: str) -> str:
+    """Build a piecewise-linear FFmpeg expression for the horizontal camera."""
     points = sorted(camera, key=lambda point: point.timestamp)
+    fallback = f"(iw-({crop_width_expr}))/2"
     if not points:
-        return f"(iw-({crop_width_expr}))/2"
-    normalized = [(max(0.0, p.timestamp - clip_start), p.center_x) for p in points]
+        return fallback
+
+    normalized = [(max(0.0, point.timestamp - clip_start), point.center_x) for point in points]
     expression = f"({normalized[-1][1]:.3f})"
     for index in range(len(normalized) - 2, -1, -1):
         t0, x0 = normalized[index]
@@ -57,22 +60,40 @@ def _camera_x_expression(camera: Sequence[CameraPoint], clip_start: float, crop_
             continue
         center = f"({x0:.3f}+({x1:.3f}-{x0:.3f})*(t-{t0:.3f})/{t1-t0:.3f})"
         expression = f"if(lt(t\\,{t1:.3f})\\,{center}\\,{expression})"
+
     crop_width = f"({crop_width_expr})"
-    return f"clip(({expression})-({crop_width})/2\\,0\\,iw-({crop_width}))"
+    return f"clip(({expression})-({crop_width})/2\\,0\\,max(0\\,iw-({crop_width})))"
 
 
-def render_vertical_clip(video_path: Path, output_path: Path, start: float, end: float, subtitle_path: Path | None = None, *, camera: Sequence[CameraPoint] | None = None, width: int = 1080, height: int = 1920, encoder: str = "h264_nvenc") -> None:
+def render_vertical_clip(
+    video_path: Path,
+    output_path: Path,
+    start: float,
+    end: float,
+    subtitle_path: Path | None = None,
+    *,
+    camera: Sequence[CameraPoint] | None = None,
+    width: int = 1080,
+    height: int = 1920,
+    encoder: str = "h264_nvenc",
+) -> None:
     duration = max(0.01, end - start)
-    crop_width = "ih*9/16"
+    # Never request a crop wider than the source. This also keeps portrait input valid.
+    crop_width = "min(iw,ih*9/16)"
     if camera:
         x_expr = _camera_x_expression(camera, start, crop_width)
         vf = f"crop={crop_width}:ih:{x_expr}:0,scale={width}:{height}"
     else:
         vf = f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
     if subtitle_path:
-        subtitle_filter_path = subtitle_path.as_posix().replace("\\", "/").replace(":", "\\:")
-        vf += f",subtitles={subtitle_filter_path}"
-    command = ["ffmpeg", "-y", "-ss", str(start), "-i", str(video_path), "-t", str(duration), "-vf", vf, "-c:v", encoder, "-preset", "p4", "-b:v", "6M", "-c:a", "aac", "-b:a", "128k", str(output_path)]
+        subtitle_filter_path = subtitle_path.as_posix().replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        vf += f",subtitles='{subtitle_filter_path}'"
+    command = [
+        "ffmpeg", "-y", "-ss", str(start), "-i", str(video_path), "-t", str(duration),
+        "-vf", vf,
+        "-c:v", encoder, "-preset", "p4", "-b:v", "6M",
+        "-c:a", "aac", "-b:a", "128k", str(output_path),
+    ]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"FFmpeg render failed: {result.stderr[-4000:]}")
