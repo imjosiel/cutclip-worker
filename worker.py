@@ -11,13 +11,14 @@ QUEUE_NAME = "opusclip:media_jobs"
 
 
 def publish_status(r: redis.Redis, job_id: str, status: JobStatusEnum, progress: float,
-                   error: str = None, mp4_urls=None, xml_urls=None):
+                   error: str = None, mp4_urls=None, xml_urls=None, result_cuts=None):
     payload = JobStatusProgressPayload(
         job_id=job_id,
         status=status,
         progress_percent=progress,
         result_mp4_urls=mp4_urls,
         result_xml_urls=xml_urls,
+        result_cuts=result_cuts,
         error_message=error,
     )
     encoded = payload.model_dump_json()
@@ -52,6 +53,7 @@ def process_job(r: redis.Redis, job_payload: CreateJobPayload):
             100,
             mp4_urls=mp4_urls,
             xml_urls=xml_urls,
+            result_cuts=cuts,
         )
         print(f"[✓] Job #{job_id} concluído! {len(cuts)} cortes gerados com sucesso.")
     except Exception as exc:
