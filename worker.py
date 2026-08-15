@@ -2,8 +2,12 @@ import os
 import time
 import json
 import redis
+from dotenv import load_dotenv
+
 from schemas import CreateJobPayload, JobStatusProgressPayload, JobStatusEnum
 from real_pipeline import run_real_ai_pipeline
+
+load_dotenv()
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
