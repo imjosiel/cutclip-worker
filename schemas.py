@@ -1,6 +1,6 @@
 from enum import Enum
-from typing import Optional, List
-from pydantic import BaseModel, Field, HttpUrl
+from typing import Optional, List, Dict, Any
+from pydantic import BaseModel, Field
 
 class JobStatusEnum(str, Enum):
     QUEUED = "QUEUED"
@@ -28,4 +28,5 @@ class JobStatusProgressPayload(BaseModel):
     progress_percent: float = Field(default=0.0, ge=0.0, le=100.0)
     result_mp4_urls: Optional[List[str]] = None
     result_xml_urls: Optional[List[str]] = None
+    result_cuts: Optional[List[Dict[str, Any]]] = None
     error_message: Optional[str] = None
