@@ -7,15 +7,16 @@ from .domain import Candidate, CandidateJudgment, DurationPreference, QualitySco
 
 @dataclass(frozen=True)
 class RankConfig:
-    context_independence: float = 0.25
-    payoff: float = 0.25
-    hook: float = 0.25
-    substance: float = 0.15
+    context_independence: float = 0.20
+    payoff: float = 0.20
+    hook: float = 0.20
+    substance: float = 0.10
+    visual_event: float = 0.20
     duration: float = 0.10
     duration_preference: DurationPreference = DurationPreference()
 
     def __post_init__(self) -> None:
-        total = self.context_independence + self.payoff + self.hook + self.substance + self.duration
+        total = self.context_independence + self.payoff + self.hook + self.substance + self.visual_event + self.duration
         if abs(total - 1.0) > 1e-6:
             raise ValueError(f"ranking weights must sum to 1.0, got {total:.6f}")
 
@@ -26,6 +27,7 @@ def score_candidate(candidate: Candidate, judgment: CandidateJudgment, config: R
         "payoff": judgment.payoff,
         "hook": judgment.hook,
         "substance": judgment.substance,
+        "visual_event": candidate.features.get("visual_event_score", 0.5),
         "duration": config.duration_preference.score(candidate.duration),
     }
     value = (
@@ -33,6 +35,7 @@ def score_candidate(candidate: Candidate, judgment: CandidateJudgment, config: R
         + components["payoff"] * config.payoff
         + components["hook"] * config.hook
         + components["substance"] * config.substance
+        + components["visual_event"] * config.visual_event
         + components["duration"] * config.duration
     )
     return QualityScore(value=max(0.0, min(1.0, value)), components=components)
