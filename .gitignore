@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+ENV/
+*.pt
+*.onnx
+*.bin
+*.mp4
+*.mkv
+*.avi
+*.mov
+artifacts/
+cortes_opusclip_final/
+.DS_Store
