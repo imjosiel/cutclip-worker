@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from typing import Sequence
@@ -44,25 +45,68 @@ def write_ass(words: Sequence[Word], clip_start: float, clip_end: float, path: P
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _camera_x_expression(camera: Sequence[CameraPoint], clip_start: float, crop_width_expr: str) -> str:
-    """Build a piecewise-linear FFmpeg expression for the horizontal camera."""
+def _simplify_camera_points(camera: Sequence[CameraPoint], clip_start: float, *, max_points: int = 32) -> list[CameraPoint]:
+    """Reduce dense YOLO camera tracking to a bounded set of render keyframes."""
     points = sorted(camera, key=lambda point: point.timestamp)
-    fallback = f"(iw-({crop_width_expr}))/2"
     if not points:
-        return fallback
+        return []
 
-    normalized = [(max(0.0, point.timestamp - clip_start), point.center_x) for point in points]
-    expression = f"({normalized[-1][1]:.3f})"
-    for index in range(len(normalized) - 2, -1, -1):
-        t0, x0 = normalized[index]
-        t1, x1 = normalized[index + 1]
-        if t1 <= t0:
+    normalized = [
+        CameraPoint(max(0.0, point.timestamp - clip_start), point.center_x, point.center_y, point.zoom)
+        for point in points
+    ]
+
+    # Always keep the first/last point and sample the rest uniformly. This keeps
+    # the FFmpeg expression bounded even when YOLO produced one point per frame.
+    if len(normalized) <= max_points:
+        return normalized
+
+    selected: list[CameraPoint] = []
+    for index in range(max_points):
+        source_index = round(index * (len(normalized) - 1) / (max_points - 1))
+        selected.append(normalized[source_index])
+    return selected
+
+
+def _camera_x_expression(camera: Sequence[CameraPoint], crop_width: int, source_width: int) -> str:
+    """Build a bounded piecewise-linear FFmpeg expression for horizontal camera motion."""
+    if not camera:
+        return str(max(0, (source_width - crop_width) // 2))
+
+    points = sorted(camera, key=lambda point: point.timestamp)
+    expression = f"{points[-1].center_x:.2f}"
+    for index in range(len(points) - 2, -1, -1):
+        current = points[index]
+        next_point = points[index + 1]
+        if next_point.timestamp <= current.timestamp:
             continue
-        center = f"({x0:.3f}+({x1:.3f}-{x0:.3f})*(t-{t0:.3f})/{t1-t0:.3f})"
-        expression = f"if(lt(t\\,{t1:.3f})\\,{center}\\,{expression})"
+        center = (
+            f"({current.center_x:.2f}+({next_point.center_x:.2f}-{current.center_x:.2f})"
+            f"*(t-{current.timestamp:.3f})/{next_point.timestamp-current.timestamp:.3f})"
+        )
+        expression = f"if(lt(t\\,{next_point.timestamp:.3f})\\,{center}\\,{expression})"
 
-    crop_width = f"({crop_width_expr})"
-    return f"clip(({expression})-({crop_width})/2\\,0\\,max(0\\,iw-({crop_width})))"
+    max_x = max(0, source_width - crop_width)
+    return f"clip(({expression})-{crop_width}/2\\,0\\,{max_x})"
+
+
+def _probe_video_size(video_path: Path) -> tuple[int, int]:
+    """Read the source dimensions using ffprobe."""
+    command = [
+        "ffprobe", "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "json",
+        str(video_path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {result.stderr[-2000:]}")
+    try:
+        stream = json.loads(result.stdout)["streams"][0]
+        return int(stream["width"]), int(stream["height"])
+    except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("ffprobe did not return valid video dimensions") from exc
 
 
 def render_vertical_clip(
@@ -78,17 +122,24 @@ def render_vertical_clip(
     encoder: str = "h264_nvenc",
 ) -> None:
     duration = max(0.01, end - start)
-    # Keep the crop width even so the result is valid for common hardware encoders.
-    # Escape the comma because this expression is parsed by FFmpeg's filtergraph parser.
-    crop_width = r"trunc(min(iw\,ih*9/16)/2)*2"
+    source_width, source_height = _probe_video_size(video_path)
+
+    # Compute an even 9:16 crop from the actual source dimensions instead of
+    # asking FFmpeg to evaluate a nested min()/trunc() expression at runtime.
+    crop_width = max(2, min(source_width, int(source_height * 9 / 16)) // 2 * 2)
+    crop_height = source_height
+
     if camera:
-        x_expr = _camera_x_expression(camera, start, crop_width)
-        vf = f"crop={crop_width}:ih:{x_expr}:0,scale={width}:{height}"
+        simplified_camera = _simplify_camera_points(camera, start)
+        x_expr = _camera_x_expression(simplified_camera, crop_width, source_width)
+        vf = f"crop={crop_width}:{crop_height}:{x_expr}:0,scale={width}:{height}"
     else:
-        vf = f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        vf = f"crop={crop_width}:{crop_height}:(iw-{crop_width})/2:0,scale={width}:{height}"
+
     if subtitle_path:
         subtitle_filter_path = subtitle_path.as_posix().replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
         vf += f",subtitles='{subtitle_filter_path}'"
+
     command = [
         "ffmpeg", "-y", "-ss", str(start), "-i", str(video_path), "-t", str(duration),
         "-vf", vf,
