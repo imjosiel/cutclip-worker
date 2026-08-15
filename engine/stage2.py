@@ -12,12 +12,22 @@ from .segmentation import segment_words
 from .transcript import load_words
 
 
+def _word_payload(word) -> dict[str, Any]:
+    return {
+        "text": word.text,
+        "start": word.start,
+        "end": word.end,
+        "confidence": word.confidence,
+    }
+
+
 def _segment_payload(segment: ClipSegment) -> dict[str, Any]:
     return {
         "start": segment.start,
         "end": segment.end,
         "duration": segment.duration,
         "text": segment.text,
+        "words": [_word_payload(word) for word in segment.words],
     }
 
 
@@ -29,6 +39,7 @@ def _candidate_payload(candidate: Candidate) -> dict[str, Any]:
         "duration": candidate.duration,
         "text": candidate.segment.text,
         "features": candidate.features,
+        "words": [_word_payload(word) for word in candidate.segment.words],
     }
 
 
@@ -63,7 +74,6 @@ def _cheap_score(candidate: Candidate) -> float:
 
 
 def _context_for_candidate(candidate: Candidate, segments: list[ClipSegment]) -> tuple[str, str]:
-    """Find the discourse unit containing the candidate without relying on object identity."""
     index = next(
         (i for i, segment in enumerate(segments) if abs(segment.start - candidate.start) < 1e-6),
         None,
@@ -138,6 +148,7 @@ def run_stage2(
             "end": candidate.end,
             "duration": candidate.duration,
             "text": candidate.segment.text,
+            "words": [_word_payload(word) for word in candidate.segment.words],
             "quality_score": quality.value,
             "score_components": quality.components,
             "judgment": _judgment_payload(judgments[candidate.candidate_id]),
