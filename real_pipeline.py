@@ -12,6 +12,7 @@ from engine.stage3 import run_stage3_candidate_vision
 from engine.vision import YoloSubjectDetector
 from engine.domain import Candidate, ClipSegment, Word
 from engine.composition import render_candidates
+from engine.job_context import reset_title_language, set_title_language
 
 
 def _engine_candidates(ranked_path: Path) -> list[Candidate]:
@@ -49,15 +50,21 @@ def run_real_ai_pipeline(video_path_str: str, target_cuts: int, progress_callbac
     judge_budget = max(24, min(100, target_cuts * 5))
     visual_budget = max(1, min(24, target_cuts))
     moment_budget = max(1, min(24, target_cuts))
-    stats = run_stage2(
-        transcript_path,
-        artifacts_dir,
-        video_path=video_path,
-        max_judge_candidates=judge_budget,
-        max_visual_candidates=visual_budget,
-        max_moment_candidates=moment_budget,
-        max_results=max(1, target_cuts),
-    )
+    language_config = style.get("language") or {}
+    title_language = str(language_config.get("title", "source")) if isinstance(language_config, dict) else "source"
+    title_language_token = set_title_language(title_language)
+    try:
+        stats = run_stage2(
+            transcript_path,
+            artifacts_dir,
+            video_path=video_path,
+            max_judge_candidates=judge_budget,
+            max_visual_candidates=visual_budget,
+            max_moment_candidates=moment_budget,
+            max_results=max(1, target_cuts),
+        )
+    finally:
+        reset_title_language(title_language_token)
     ranked_path = artifacts_dir / "ranked_candidates.json"
     candidates = _engine_candidates(ranked_path)
     if not candidates:
