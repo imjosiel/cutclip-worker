@@ -69,30 +69,15 @@ def rank_candidates(
     max_results: int | None = None,
     max_temporal_iou: float = 0.40,
 ) -> list[tuple[Candidate, QualityScore]]:
-    """Rank all judged candidates, preferring clip-worthy ones but backfilling.
-
-    The old implementation discarded every candidate with ``clip_worthy=False``.
-    That made a request for a large batch (for example 37 clips) return only a few
-    results even when many additional candidates had useful scores. We now use
-    clip-worthiness as the first ranking tier and backfill from the remaining
-    candidates only when necessary. This preserves quality for the top of the
-    list while making the requested batch size meaningful.
-    """
+    """Rank judged candidates and return only candidates explicitly approved as clip-worthy."""
     worthy: list[tuple[Candidate, QualityScore]] = []
-    fallback: list[tuple[Candidate, QualityScore]] = []
     for candidate in candidates:
         judgment = judgments.get(candidate.candidate_id)
-        if judgment is None:
+        if judgment is None or not judgment.clip_worthy:
             continue
-        item = (candidate, score_candidate(candidate, judgment, config))
-        (worthy if judgment.clip_worthy else fallback).append(item)
+        worthy.append((candidate, score_candidate(candidate, judgment, config)))
 
     worthy.sort(key=lambda item: item[1].value, reverse=True)
-    fallback.sort(key=lambda item: item[1].value, reverse=True)
     selected: list[tuple[Candidate, QualityScore]] = []
-
     _select_diverse(worthy, selected, max_results=max_results, max_temporal_iou=max_temporal_iou)
-    if max_results is None or len(selected) < max_results:
-        _select_diverse(fallback, selected, max_results=max_results, max_temporal_iou=max_temporal_iou)
-
     return selected
