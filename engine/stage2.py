@@ -40,22 +40,6 @@ def _judgment_payload(judgment: CandidateJudgment) -> dict[str, Any]:
     }
 
 
-def _visual_judgment(candidate: Candidate, visual: dict[str, Any]) -> CandidateJudgment:
-    event = float(visual.get("visual_event_score", candidate.features.get("visual_event_score", candidate.features.get("audio_event_score", 0.5))))
-    intensity = float(visual.get("event_intensity", event))
-    relevance = float(visual.get("narrative_relevance", event))
-    payoff = float(visual.get("temporal_payoff", event))
-    confidence = float(visual.get("confidence", 0.0))
-    return CandidateJudgment(
-        candidate_id=candidate.candidate_id, clip_worthy=event >= 0.35 or relevance >= 0.45,
-        hook=max(event, intensity), context_independence=relevance, coherence=(relevance + payoff) / 2.0,
-        substance=relevance, payoff=payoff, confidence=confidence,
-        reason=str(visual.get("reason", visual.get("event_summary", ""))),
-        title=str(visual.get("suggested_title", "")), model=str(visual.get("model", "vision-discovery")),
-        raw={k: v for k, v in visual.items() if k not in {"frame_timestamps"}},
-    )
-
-
 def _cheap_score(candidate: Candidate) -> float:
     confidence_values = [w.confidence for w in candidate.segment.words if w.confidence is not None]
     asr_confidence = sum(confidence_values) / len(confidence_values) if confidence_values else 1.0
@@ -75,6 +59,57 @@ def _context_for_candidate(candidate: Candidate, segments: list[ClipSegment]) ->
     if index is None:
         return "", ""
     return (segments[index - 1].text if index > 0 else "", segments[index + 1].text if index + 1 < len(segments) else "")
+
+
+def _attach_transcript_words(candidate: Candidate, words) -> Candidate:
+    """Attach transcript words overlapping the discovered candidate interval.
+
+    Visual/audio discovery candidates are created independently from ASR and can
+    therefore arrive without words. They still need transcript context so the
+    semantic judges and the caption renderer operate on the same clip interval.
+    """
+    if candidate.segment.words:
+        return candidate
+    overlapping = tuple(word for word in words if word.end > candidate.start and word.start < candidate.end)
+    if not overlapping:
+        return candidate
+    return replace(
+        candidate,
+        segment=ClipSegment(start=candidate.start, end=candidate.end, words=overlapping),
+    )
+
+
+def _is_placeholder_title(title: str) -> bool:
+    normalized = " ".join(title.strip().lower().split())
+    return normalized in {
+        "momento sem evento",
+        "momento sem eventos",
+        "sem evento",
+        "sem eventos",
+        "no event",
+        "no events",
+        "eventless moment",
+        "no significant event",
+    }
+
+
+def _fallback_title(candidate: Candidate) -> str:
+    """Build a non-generic title when a judge did not return a usable one."""
+    words = [word.text.strip() for word in candidate.segment.words if word.text.strip()]
+    if not words:
+        return ""
+    title = " ".join(words[:10]).strip(" ,.;:!?-")
+    return title
+
+
+def _ensure_valid_title(candidate: Candidate, judgment: CandidateJudgment) -> CandidateJudgment:
+    title = judgment.title.strip()
+    if title and not _is_placeholder_title(title):
+        return judgment
+    fallback = _fallback_title(candidate)
+    if not fallback:
+        return judgment
+    return replace(judgment, title=fallback, raw={**judgment.raw, "title_fallback": True})
 
 
 def _expand_candidate(candidate: Candidate, segments: list[ClipSegment], *, before: bool, after: bool, max_seconds: float = 12.0) -> Candidate:
@@ -205,39 +240,46 @@ def run_stage2(
         write_json(artifacts_dir / "media_index.json", {"version": 1, "samples": []})
 
     candidates = merge_audio_candidates(merge_visual_candidates(semantic_candidates, visual_candidates), audio_candidates)
+    # Discovery candidates originate from visual/audio detectors and often have no
+    # transcript attached. Enrich every candidate before judging so captions and
+    # semantic reasoning see the same time interval.
+    candidates = [_attach_transcript_words(candidate, words) for candidate in candidates]
     write_json(artifacts_dir / "segments.json", {"version": 1, "segments": [_segment_payload(s) for s in segments]})
-    write_json(artifacts_dir / "candidates.json", {"version": 6, "candidates": [_candidate_payload(c) for c in candidates]})
+    write_json(artifacts_dir / "candidates.json", {"version": 7, "candidates": [_candidate_payload(c) for c in candidates]})
     write_json(artifacts_dir / "visual_candidates.json", {"version": 1, "count": len(visual_candidates), "candidates": [_candidate_payload(c) for c in visual_candidates]})
     write_json(artifacts_dir / "audio_candidates.json", {"version": 1, "count": len(audio_candidates), "candidates": [_candidate_payload(c) for c in audio_candidates]})
 
     candidates_for_judge = sorted(candidates, key=_cheap_score, reverse=True)[:max_judge_candidates]
     semantic_judge = judge or CandidateSemanticJudge(); final_candidates: list[Candidate] = []; judgments: dict[str, CandidateJudgment] = {}
     for original in candidates_for_judge:
-        discovery_only = (original.features.get("visual_discovery", 0.0) > 0.0 or original.features.get("audio_discovery", 0.0) > 0.0) and not original.segment.words
-        if discovery_only: final_candidates.append(original); continue
         before, after = _context_for_candidate(original, segments); first = semantic_judge.evaluate(original, before=before, after=after)
         candidate = _expand_candidate(original, segments, before=first.needs_before, after=first.needs_after)
         if candidate.start != original.start or candidate.end != original.end:
             expanded_before, expanded_after = _context_for_candidate(candidate, segments); judgments[candidate.candidate_id] = semantic_judge.evaluate(candidate, before=expanded_before, after=expanded_after)
-        else: judgments[candidate.candidate_id] = first
+        else:
+            judgments[candidate.candidate_id] = first
         final_candidates.append(candidate)
 
     visual_budget = max_visual_candidates if max_visual_candidates is not None else min(24, max(1, max_results))
     moment_budget = max_moment_candidates if max_moment_candidates is not None else min(24, max(1, max_results))
     final_candidates, visual_results = _apply_visual_reasoning(video_path, final_candidates, artifacts_dir, max_candidates=visual_budget)
-    for candidate in final_candidates:
-        if not candidate.segment.words and candidate.candidate_id not in judgments:
-            visual = visual_results.get(candidate.candidate_id, {}); judgments[candidate.candidate_id] = _visual_judgment(candidate, visual)
     moment_results = _apply_moment_reasoning(final_candidates, judgments, visual_results, segments, artifacts_dir, max_candidates=moment_budget)
     final_candidates, moment_results = _apply_moment_boundaries(final_candidates, moment_results, video_duration)
+    # Boundary expansion changes the actual caption interval, so resolve titles
+    # again only through transcript-backed fallback when the model returned a
+    # placeholder/empty title. Never let a generic event label reach the renderer.
+    for candidate in final_candidates:
+        judgment = judgments.get(candidate.candidate_id)
+        if judgment is not None:
+            judgments[candidate.candidate_id] = _ensure_valid_title(candidate, judgment)
     write_json(artifacts_dir / "moment_judgments.json", {"version": 2, "enabled": bool(moment_results), "model": MomentJudgeConfig.from_env().model if MomentJudgeConfig.from_env() else "", "results": [{"candidate_id": candidate_id, **result} for candidate_id, result in moment_results.items()]})
 
-    fingerprint = config_fingerprint(transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size, max_judge_candidates, max_results, visual_budget, moment_budget, rank_config, getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(), MomentJudgeConfig.from_env(), "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v2", "moment-boundaries-v1")
-    write_json(artifacts_dir / "candidate_judgments.json", {"version": 8, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
+    fingerprint = config_fingerprint(transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size, max_judge_candidates, max_results, visual_budget, moment_budget, rank_config, getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(), MomentJudgeConfig.from_env(), "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v2", "moment-boundaries-v1", "discovery-transcript-enrichment-v1", "quality-gate-v1", "title-validation-v1")
+    write_json(artifacts_dir / "candidate_judgments.json", {"version": 9, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
 
     ranked = rank_candidates(final_candidates, judgments, config=rank_config, max_results=max_results)
     ranked_payload = []
     for rank, (candidate, quality) in enumerate(ranked, start=1):
         ranked_payload.append({"rank": rank, "candidate_id": candidate.candidate_id, "start": candidate.start, "end": candidate.end, "duration": candidate.duration, "text": candidate.segment.text, "words": [_word_payload(word) for word in candidate.segment.words], "features": candidate.features, "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]), "moment_type": moment_results.get(candidate.candidate_id, {}).get("moment_type", "")})
-    write_json(artifacts_dir / "ranked_candidates.json", {"version": 8, "fingerprint": fingerprint, "results": ranked_payload})
+    write_json(artifacts_dir / "ranked_candidates.json", {"version": 9, "fingerprint": fingerprint, "results": ranked_payload})
     return {"candidates": len(candidates), "semantic_candidates": len(semantic_candidates), "visual_candidates": len(visual_candidates), "audio_candidates": len(audio_candidates), "judged": len(judgments), "moment_judged": len(moment_results), "ranked": len(ranked)}
