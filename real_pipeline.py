@@ -11,25 +11,71 @@ from engine.stage2 import run_stage2
 from engine.stage3 import run_stage3_candidate_vision
 from engine.vision import YoloSubjectDetector
 from engine.domain import Candidate, ClipSegment, Word
+from engine.transcript import load_words
 from engine.composition import render_candidates
 from engine.job_context import reset_title_language, set_title_language
 
 
-def _engine_candidates(ranked_path: Path) -> list[Candidate]:
+_GENERIC_TITLES = {
+    "breve demonstração",
+    "breve demonstracao",
+    "momento sem evento",
+    "momento sem eventos",
+    "sem evento",
+    "sem eventos",
+    "no event",
+    "no events",
+    "eventless moment",
+    "no significant event",
+}
+
+
+def _title_from_words(words: tuple[Word, ...]) -> str:
+    text = " ".join(word.text.strip() for word in words if word.text.strip())
+    return text[:100].strip(" ,.;:!?-")
+
+
+def _engine_candidates(ranked_path: Path, transcript_path: Path) -> list[Candidate]:
     data = json.loads(ranked_path.read_text(encoding="utf-8"))
-    return [
-        Candidate(
-            item["candidate_id"],
-            ClipSegment(
-                float(item["start"]),
-                float(item["end"]),
-                tuple(Word(str(w.get("text", "")), float(w["start"]), float(w["end"]), w.get("confidence")) for w in item.get("words", [])),
-            ),
-            str(item.get("judgment", {}).get("suggested_title", "")),
-            features=item.get("features", {}),
+    transcript_words = load_words(transcript_path)
+    candidates: list[Candidate] = []
+
+    for item in data.get("results", []):
+        start = float(item["start"])
+        end = float(item["end"])
+        words = tuple(
+            Word(
+                str(w.get("text", w.get("word", ""))),
+                float(w["start"]),
+                float(w["end"]),
+                w.get("confidence"),
+            )
+            for w in item.get("words", [])
+            if w.get("start") is not None and w.get("end") is not None and str(w.get("text", w.get("word", ""))).strip()
         )
-        for item in data.get("results", [])
-    ]
+
+        # The final moment judge can move the boundaries after the original
+        # candidate was enriched. Rehydrate captions from the authoritative
+        # transcript using the FINAL interval instead of trusting a stale/empty
+        # candidate word list from an earlier stage.
+        final_words = tuple(word for word in transcript_words if word.end > start and word.start < end)
+        if final_words:
+            words = final_words
+
+        title = str(item.get("judgment", {}).get("suggested_title", "")).strip()
+        if title.lower() in _GENERIC_TITLES or not title:
+            title = _title_from_words(words)
+
+        candidates.append(
+            Candidate(
+                item["candidate_id"],
+                ClipSegment(start, end, words),
+                title,
+                features=item.get("features", {}),
+            )
+        )
+
+    return candidates
 
 
 def run_real_ai_pipeline(video_path_str: str, target_cuts: int, progress_callback, style_config: StyleConfig | dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -66,7 +112,7 @@ def run_real_ai_pipeline(video_path_str: str, target_cuts: int, progress_callbac
     finally:
         reset_title_language(title_language_token)
     ranked_path = artifacts_dir / "ranked_candidates.json"
-    candidates = _engine_candidates(ranked_path)
+    candidates = _engine_candidates(ranked_path, transcript_path)
     if not candidates:
         raise RuntimeError(f"Stage 2 selected no candidates (generated={stats['candidates']}, judged={stats['judged']})")
 
