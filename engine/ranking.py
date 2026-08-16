@@ -15,7 +15,6 @@ class RankConfig:
     audio_event: float = 0.10
     duration: float = 0.10
     duration_preference: DurationPreference = DurationPreference()
-    minimum_quality: float = 0.35
     clip_worthy_priority: float = 0.04
 
     def __post_init__(self) -> None:
@@ -23,8 +22,6 @@ class RankConfig:
                  + self.visual_event + self.audio_event + self.duration)
         if abs(total - 1.0) > 1e-6:
             raise ValueError(f"ranking weights must sum to 1.0, got {total:.6f}")
-        if not 0.0 <= self.minimum_quality <= 1.0:
-            raise ValueError("minimum_quality must be between 0 and 1")
         if not 0.0 <= self.clip_worthy_priority <= 0.20:
             raise ValueError("clip_worthy_priority must be between 0 and 0.20")
 
@@ -54,7 +51,7 @@ def temporal_iou(a: Candidate, b: Candidate) -> float:
 
 
 def _selection_score(candidate: Candidate, quality: QualityScore, judgment: CandidateJudgment, config: RankConfig) -> float:
-    """Use clip_worthy as a soft editorial preference, never as a hard gate."""
+    """Use judge decisions as a soft preference, never as a hard eligibility gate."""
     priority = config.clip_worthy_priority if judgment.clip_worthy else 0.0
     return quality.value + priority
 
@@ -88,22 +85,19 @@ def rank_candidates(
     max_results: int | None = None,
     max_temporal_iou: float = 0.40,
 ) -> list[tuple[Candidate, QualityScore]]:
-    """Score all judged candidates and select the best diverse set.
+    """Make the final editorial selection from every renderable judged candidate.
 
-    ``clip_worthy`` is deliberately a soft preference rather than a binary
-    filter. The semantic and moment judges provide evidence; this stage makes
-    the final editorial selection. A minimum quality floor prevents the
-    selector from filling the requested count with obvious garbage.
+    Quality is continuous: the best N candidates win. ``clip_worthy`` is an
+    editorial signal that slightly boosts a candidate, but it never prevents
+    the selector from reaching the requested count. Candidates without
+    transcript words are not renderable and are therefore excluded here.
     """
     scored: list[tuple[Candidate, QualityScore]] = []
     for candidate in candidates:
         judgment = judgments.get(candidate.candidate_id)
-        if judgment is None:
+        if judgment is None or not candidate.segment.words:
             continue
-        quality = score_candidate(candidate, judgment, config)
-        if quality.value < config.minimum_quality:
-            continue
-        scored.append((candidate, quality))
+        scored.append((candidate, score_candidate(candidate, judgment, config)))
 
     selected: list[tuple[Candidate, QualityScore]] = []
     _select_diverse(
