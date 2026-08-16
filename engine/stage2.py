@@ -14,6 +14,7 @@ from .media_index import annotate_candidate_features, build_media_index
 from .moment_judge import MomentJudge, MomentJudgeConfig
 from .ranking import RankConfig, rank_candidates
 from .segmentation import segment_words
+from .title_judge import FinalTitleJudge
 from .transcript import load_words
 from .vision_candidates import discover_visual_candidates, merge_visual_candidates
 from .vision_judge import CandidateVisionJudge, VisionJudgeConfig
@@ -62,44 +63,26 @@ def _context_for_candidate(candidate: Candidate, segments: list[ClipSegment]) ->
 
 
 def _attach_transcript_words(candidate: Candidate, words) -> Candidate:
-    """Attach transcript words overlapping the discovered candidate interval.
-
-    Visual/audio discovery candidates are created independently from ASR and can
-    therefore arrive without words. They still need transcript context so the
-    semantic judges and the caption renderer operate on the same clip interval.
-    """
+    """Attach transcript words overlapping the discovered candidate interval."""
     if candidate.segment.words:
         return candidate
     overlapping = tuple(word for word in words if word.end > candidate.start and word.start < candidate.end)
     if not overlapping:
         return candidate
-    return replace(
-        candidate,
-        segment=ClipSegment(start=candidate.start, end=candidate.end, words=overlapping),
-    )
+    return replace(candidate, segment=ClipSegment(start=candidate.start, end=candidate.end, words=overlapping))
 
 
 def _is_placeholder_title(title: str) -> bool:
     normalized = " ".join(title.strip().lower().split())
     return normalized in {
-        "momento sem evento",
-        "momento sem eventos",
-        "sem evento",
-        "sem eventos",
-        "no event",
-        "no events",
-        "eventless moment",
-        "no significant event",
+        "breve demonstração", "breve demonstracao", "momento sem evento", "momento sem eventos",
+        "sem evento", "sem eventos", "no event", "no events", "eventless moment", "no significant event",
     }
 
 
 def _fallback_title(candidate: Candidate) -> str:
-    """Build a non-generic title when a judge did not return a usable one."""
     words = [word.text.strip() for word in candidate.segment.words if word.text.strip()]
-    if not words:
-        return ""
-    title = " ".join(words[:10]).strip(" ,.;:!?-")
-    return title
+    return " ".join(words[:10]).strip(" ,.;:!?-") if words else ""
 
 
 def _ensure_valid_title(candidate: Candidate, judgment: CandidateJudgment) -> CandidateJudgment:
@@ -220,6 +203,40 @@ def _apply_moment_reasoning(
     return results
 
 
+def _generate_final_titles(
+    ranked: list[tuple[Candidate, Any]], judgments: dict[str, CandidateJudgment], artifacts_dir: Path,
+) -> None:
+    """Generate title/summary from the exact final transcript interval after ranking."""
+    generator = FinalTitleJudge()
+    results: list[dict[str, Any]] = []
+    for candidate, _quality in ranked:
+        try:
+            result = generator.evaluate(candidate)
+            title = result["title"]
+            if not title or _is_placeholder_title(title):
+                raise ValueError("final title generator returned an empty or generic title")
+            previous = judgments.get(candidate.candidate_id)
+            if previous is not None:
+                judgments[candidate.candidate_id] = replace(
+                    previous,
+                    title=title,
+                    model=result["model"],
+                    raw={**previous.raw, "final_title_generation": {"summary": result["summary"], "title": title}},
+                )
+            results.append({"candidate_id": candidate.candidate_id, **result})
+        except Exception as exc:
+            previous = judgments.get(candidate.candidate_id)
+            fallback = _fallback_title(candidate)
+            if previous is not None and fallback:
+                judgments[candidate.candidate_id] = replace(
+                    previous,
+                    title=fallback,
+                    raw={**previous.raw, "final_title_generation_error": str(exc), "title_fallback": True},
+                )
+            results.append({"candidate_id": candidate.candidate_id, "summary": "", "title": fallback, "model": generator.config.model, "error": str(exc)})
+    write_json(artifacts_dir / "title_judgments.json", {"version": 1, "enabled": True, "model": generator.config.model, "results": results})
+
+
 def run_stage2(
     transcript_path: Path, artifacts_dir: Path, *, video_path: Path | None = None,
     max_judge_candidates: int = 24, max_results: int = 10,
@@ -240,9 +257,6 @@ def run_stage2(
         write_json(artifacts_dir / "media_index.json", {"version": 1, "samples": []})
 
     candidates = merge_audio_candidates(merge_visual_candidates(semantic_candidates, visual_candidates), audio_candidates)
-    # Discovery candidates originate from visual/audio detectors and often have no
-    # transcript attached. Enrich every candidate before judging so captions and
-    # semantic reasoning see the same time interval.
     candidates = [_attach_transcript_words(candidate, words) for candidate in candidates]
     write_json(artifacts_dir / "segments.json", {"version": 1, "segments": [_segment_payload(s) for s in segments]})
     write_json(artifacts_dir / "candidates.json", {"version": 7, "candidates": [_candidate_payload(c) for c in candidates]})
@@ -265,21 +279,19 @@ def run_stage2(
     final_candidates, visual_results = _apply_visual_reasoning(video_path, final_candidates, artifacts_dir, max_candidates=visual_budget)
     moment_results = _apply_moment_reasoning(final_candidates, judgments, visual_results, segments, artifacts_dir, max_candidates=moment_budget)
     final_candidates, moment_results = _apply_moment_boundaries(final_candidates, moment_results, video_duration)
-    # Boundary expansion changes the actual caption interval, so resolve titles
-    # again only through transcript-backed fallback when the model returned a
-    # placeholder/empty title. Never let a generic event label reach the renderer.
     for candidate in final_candidates:
         judgment = judgments.get(candidate.candidate_id)
         if judgment is not None:
             judgments[candidate.candidate_id] = _ensure_valid_title(candidate, judgment)
     write_json(artifacts_dir / "moment_judgments.json", {"version": 2, "enabled": bool(moment_results), "model": MomentJudgeConfig.from_env().model if MomentJudgeConfig.from_env() else "", "results": [{"candidate_id": candidate_id, **result} for candidate_id, result in moment_results.items()]})
 
-    fingerprint = config_fingerprint(transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size, max_judge_candidates, max_results, visual_budget, moment_budget, rank_config, getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(), MomentJudgeConfig.from_env(), "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v2", "moment-boundaries-v1", "discovery-transcript-enrichment-v1", "quality-gate-v1", "title-validation-v1")
-    write_json(artifacts_dir / "candidate_judgments.json", {"version": 9, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
-
+    fingerprint = config_fingerprint(transcript_path.stat().st_mtime_ns, transcript_path.stat().st_size, max_judge_candidates, max_results, visual_budget, moment_budget, rank_config, getattr(semantic_judge, "config", None), VisionJudgeConfig.from_env(), MomentJudgeConfig.from_env(), "context-expansion-v1", "media-index-v1", "visual-discovery-v2", "vision-reasoning-v3", "audio-discovery-v1", "moment-judge-v2", "moment-boundaries-v1", "discovery-transcript-enrichment-v1", "quality-gate-v1", "title-validation-v1", "final-title-from-transcript-v1")
     ranked = rank_candidates(final_candidates, judgments, config=rank_config, max_results=max_results)
+    _generate_final_titles(ranked, judgments, artifacts_dir)
+    write_json(artifacts_dir / "candidate_judgments.json", {"version": 10, "fingerprint": fingerprint, "judgments": [_judgment_payload(j) for j in judgments.values()]})
+
     ranked_payload = []
     for rank, (candidate, quality) in enumerate(ranked, start=1):
         ranked_payload.append({"rank": rank, "candidate_id": candidate.candidate_id, "start": candidate.start, "end": candidate.end, "duration": candidate.duration, "text": candidate.segment.text, "words": [_word_payload(word) for word in candidate.segment.words], "features": candidate.features, "quality_score": quality.value, "score_components": quality.components, "judgment": _judgment_payload(judgments[candidate.candidate_id]), "moment_type": moment_results.get(candidate.candidate_id, {}).get("moment_type", "")})
-    write_json(artifacts_dir / "ranked_candidates.json", {"version": 9, "fingerprint": fingerprint, "results": ranked_payload})
+    write_json(artifacts_dir / "ranked_candidates.json", {"version": 10, "fingerprint": fingerprint, "results": ranked_payload})
     return {"candidates": len(candidates), "semantic_candidates": len(semantic_candidates), "visual_candidates": len(visual_candidates), "audio_candidates": len(audio_candidates), "judged": len(judgments), "moment_judged": len(moment_results), "ranked": len(ranked)}
