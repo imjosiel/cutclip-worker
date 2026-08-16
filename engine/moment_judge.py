@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .domain import Candidate
+from .job_context import get_title_language
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,7 @@ class MomentJudge:
             "visual_change_peak": features.get("visual_change_peak", 0.0),
             "audio_event_score": features.get("audio_event_score", 0.0),
         }
-        prompt = self._prompt(candidate, before, after, evidence, visual)
+        prompt = self._prompt(candidate, before, after, evidence, visual, get_title_language())
         payload = {"model": self.config.model, "temperature": 0, "messages": [
             {"role": "system", "content": "You are a short-form video moment judge. Return JSON only."},
             {"role": "user", "content": prompt},
@@ -97,5 +98,10 @@ class MomentJudge:
         return value
 
     @staticmethod
-    def _prompt(candidate: Candidate, before: str, after: str, evidence: dict[str, float], visual: dict[str, Any]) -> str:
-        return f"""Judge this candidate as an editor selecting short-form clips.\n\nCandidate duration: {candidate.duration:.1f}s\nTranscript: {candidate.segment.text}\nPrevious context: {before}\nFollowing context: {after}\nTemporal/media evidence: {json.dumps(evidence, ensure_ascii=False)}\nVisual interpretation: {json.dumps(visual, ensure_ascii=False)}\n\nDecide whether this is a genuinely compelling moment, not merely whether something changed. Use all evidence together. A strong moment may be speech-led, visual-led, audio-led, or multimodal. Do not invent events that are not supported. Prefer moments with a clear setup/payoff, emotional reaction, surprising outcome, useful insight, joke, reveal, confrontation, gameplay outcome, accident, or other concrete event.\n\nReturn exactly one JSON object with: clip_worthy (boolean), moment_type (speech_insight|story|joke|reaction|gameplay_outcome|accident|reveal|confrontation|physical_action|audio_event|visual_event|other), hook (0-1), context_independence (0-1), coherence (0-1), substance (0-1), payoff (0-1), emotional_intensity (0-1), confidence (0-1), reason (string), suggested_title (string), recommended_start_offset (number of seconds relative to candidate start), recommended_end_offset (number of seconds relative to candidate end). Keep offsets small and only change them when the evidence clearly indicates a better boundary."""
+    def _prompt(candidate: Candidate, before: str, after: str, evidence: dict[str, float], visual: dict[str, Any], title_language: str) -> str:
+        language_instruction = (
+            "Generate suggested_title in the original language of the transcript."
+            if title_language == "source"
+            else f"Generate suggested_title in {title_language}. Translate/adapt the title when necessary, even if the transcript is in another language."
+        )
+        return f"""Judge this candidate as an editor selecting short-form clips.\n\nCandidate duration: {candidate.duration:.1f}s\nTranscript: {candidate.segment.text}\nPrevious context: {before}\nFollowing context: {after}\nTemporal/media evidence: {json.dumps(evidence, ensure_ascii=False)}\nVisual interpretation: {json.dumps(visual, ensure_ascii=False)}\n\nTitle language requirement: {title_language}\n{language_instruction}\nThe suggested title must be written in that language. Do not return an English title merely because the transcript or model response is in English.\n\nDecide whether this is a genuinely compelling moment, not merely whether something changed. Use all evidence together. A strong moment may be speech-led, visual-led, audio-led, or multimodal. Do not invent events that are not supported. Prefer moments with a clear setup/payoff, emotional reaction, surprising outcome, useful insight, joke, reveal, confrontation, gameplay outcome, accident, or other concrete event.\n\nReturn exactly one JSON object with: clip_worthy (boolean), moment_type (speech_insight|story|joke|reaction|gameplay_outcome|accident|reveal|confrontation|physical_action|audio_event|visual_event|other), hook (0-1), context_independence (0-1), coherence (0-1), substance (0-1), payoff (0-1), emotional_intensity (0-1), confidence (0-1), reason (string), suggested_title (string), recommended_start_offset (number of seconds relative to candidate start), recommended_end_offset (number of seconds relative to candidate end). Keep offsets small and only change them when the evidence clearly indicates a better boundary."""
