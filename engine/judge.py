@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .domain import Candidate, CandidateJudgment
+from .job_context import get_title_language
 from .llm import LLMConfig, OpenAICompatibleLLM
 
 
@@ -41,7 +42,7 @@ class CandidateSemanticJudge:
         )
 
     def evaluate(self, candidate: Candidate, before: str = "", after: str = "") -> CandidateJudgment:
-        prompt = self._prompt(candidate, before, after)
+        prompt = self._prompt(candidate, before, after, get_title_language())
         content = self.llm.chat(
             [
                 {
@@ -81,7 +82,12 @@ class CandidateSemanticJudge:
         return data
 
     @staticmethod
-    def _prompt(candidate: Candidate, before: str, after: str) -> str:
+    def _prompt(candidate: Candidate, before: str, after: str, title_language: str) -> str:
+        language_instruction = (
+            "Generate suggested_title in the original language of the transcript."
+            if title_language == "source"
+            else f"Generate suggested_title in {title_language}. Translate/adapt the title when necessary, even if the transcript is in another language."
+        )
         return f"""Evaluate this candidate as a short-form video clip.
 
 Candidate ({candidate.duration:.1f}s):
@@ -92,6 +98,10 @@ Previous context:
 
 Following context:
 {after or '[none]'}
+
+Title language requirement: {title_language}
+{language_instruction}
+The suggested title must be written in that language. Do not return an English title merely because the transcript or model response is in English.
 
 Score each from 0 to 1 and return exactly these JSON keys:
 is_clip_worthy, hook, context_independence, coherence, substance, payoff, confidence, needs_more_context_before, needs_more_context_after, suggested_title, reason.
