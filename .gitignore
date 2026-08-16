@@ -12,6 +12,8 @@ ENV/
 *.mkv
 *.avi
 *.mov
+output/
+models/
 artifacts/
-cortes_opusclip_final/
+.env
 .DS_Store
