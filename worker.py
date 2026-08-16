@@ -69,7 +69,14 @@ def main():
     print("🚀 CutClip GPU Worker ativo (YOLOv8 + Whisper CUDA).")
     print(f"Escutando a fila '{QUEUE_NAME}' no Redis ({REDIS_HOST}:{REDIS_PORT})...")
 
-    r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0)
+    r = redis.Redis(
+        host=REDIS_HOST,
+        port=REDIS_PORT,
+        db=0,
+        socket_connect_timeout=5,
+        socket_timeout=None,
+        health_check_interval=30,
+    )
 
     while True:
         try:
@@ -82,6 +89,9 @@ def main():
         except KeyboardInterrupt:
             print("\n[!] Encerrando worker...")
             break
+        except redis.exceptions.TimeoutError:
+            # BLPOP may time out while the queue is idle. This is normal.
+            continue
         except Exception as exc:
             print(f"[!] Erro no loop do worker: {exc}")
             time.sleep(1)
