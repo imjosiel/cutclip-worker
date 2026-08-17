@@ -14,7 +14,7 @@ from subject_tracking import run_stage3_track_and_reframe
 ProgressCallback = Callable[[JobStatusEnum, float], None]
 
 
-def run_pipeline(video_path_str: str, target_cuts: int, progress_callback: ProgressCallback) -> List[Dict[str, Any]]:
+def run_pipeline(video_path_str: str, progress_callback: ProgressCallback) -> List[Dict[str, Any]]:
     vpath = Path(video_path_str)
     if not vpath.exists():
         raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {video_path_str}")
@@ -26,7 +26,7 @@ def run_pipeline(video_path_str: str, target_cuts: int, progress_callback: Progr
     transcript = run_stage1_transcribe(vpath, artifacts_dir)
 
     progress_callback(JobStatusEnum.ANALYZING, 35.0)
-    candidate_pool = select_clip_candidates(transcript, target_cuts, artifacts_dir)
+    candidate_pool = select_clip_candidates(transcript, artifacts_dir)
 
     progress_callback(JobStatusEnum.TRACKING, 60.0)
     edits = run_stage3_track_and_reframe(candidate_pool, vpath, artifacts_dir)

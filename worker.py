@@ -30,7 +30,7 @@ def process_job(r: redis.Redis, job_payload: CreateJobPayload) -> None:
 
     print(f"\n[+] Executando pipeline de IA no vídeo: {job_payload.video_url_or_path}...")
     try:
-        cuts = run_pipeline(job_payload.video_url_or_path, job_payload.target_cut_count, cb)
+        cuts = run_pipeline(job_payload.video_url_or_path, cb)
     except Exception as e:
         print(f"[!] Job #{job_id} falhou: {e}")
         cb(JobStatusEnum.FAILED, 0.0, error=str(e))

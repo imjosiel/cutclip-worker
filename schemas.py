@@ -25,7 +25,6 @@ class StyleConfig(BaseModel):
 class CreateJobPayload(BaseModel):
     job_id: str
     video_url_or_path: str
-    target_cut_count: int = Field(default=10, ge=1, le=50)
     style_config: StyleConfig = Field(default_factory=StyleConfig)
 
 

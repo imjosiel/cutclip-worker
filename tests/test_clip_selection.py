@@ -62,7 +62,7 @@ def test_select_clip_candidates_builds_real_titles_from_llm_output():
             "context_independence": 0.75, "substance_density": 0.7,
         },
     ]
-    pool = select_clip_candidates(_make_transcript(), target_cut_count=5, client=_fake_client(clips))
+    pool = select_clip_candidates(_make_transcript(), client=_fake_client(clips))
 
     assert len(pool.candidates) == 2
     titles = {c.title for c in pool.candidates}
@@ -74,12 +74,12 @@ def test_select_clip_candidates_builds_real_titles_from_llm_output():
 def test_select_clip_candidates_rejects_empty_transcript():
     empty = TranscriptArtifact(source_video_path="/x.mp4", duration_sec=10.0, language="pt", segments=[])
     with pytest.raises(ValueError):
-        select_clip_candidates(empty, target_cut_count=5, client=_fake_client([]))
+        select_clip_candidates(empty, client=_fake_client([]))
 
 
 def test_select_clip_candidates_raises_when_llm_returns_nothing_usable():
     with pytest.raises(RuntimeError):
-        select_clip_candidates(_make_transcript(), target_cut_count=5, client=_fake_client([]))
+        select_clip_candidates(_make_transcript(), client=_fake_client([]))
 
 
 def test_select_clip_candidates_deduplicates_overlapping_windows():
@@ -93,7 +93,7 @@ def test_select_clip_candidates_deduplicates_overlapping_windows():
             "hook_strength": 0.5, "payoff_clarity": 0.5, "context_independence": 0.5, "substance_density": 0.5,
         },
     ]
-    pool = select_clip_candidates(_make_transcript(), target_cut_count=5, client=_fake_client(clips))
+    pool = select_clip_candidates(_make_transcript(), client=_fake_client(clips))
     assert len(pool.candidates) == 1
     assert pool.candidates[0].title == "Corte A"
 
@@ -112,7 +112,6 @@ def test_select_clip_candidates_works_with_openai_compatible_provider():
     ]
     pool = select_clip_candidates(
         _make_transcript(),
-        target_cut_count=5,
         client=_fake_openai_compatible_client(clips),
         provider="openai_compatible",
     )
@@ -144,7 +143,7 @@ def test_build_user_prompt_tells_the_model_the_target_duration(monkeypatch):
     pós-processo levava isso em conta, tarde demais pra mudar o que o LLM
     propôs. O prompt precisa carregar essa instrução explicitamente."""
     monkeypatch.setattr(config, "TARGET_CLIP_MIN_SEC", 15.0)
-    prompt = _build_user_prompt(_make_transcript(), target_cut_count=5)
+    prompt = _build_user_prompt(_make_transcript())
     assert "15 segundos" in prompt
     assert f"{int(DURATION_TARGET_IDEAL_SEC)} segundos" in prompt
 
@@ -166,7 +165,7 @@ def test_select_clip_candidates_filters_out_short_clips(monkeypatch):
         },
     ]
     transcript = _make_transcript(duration=120.0)
-    pool = select_clip_candidates(transcript, target_cut_count=5, client=_fake_client(clips))
+    pool = select_clip_candidates(transcript, client=_fake_client(clips))
 
     assert len(pool.candidates) == 1
     assert pool.candidates[0].title == "Corte com espaço pra desenvolver a ideia"

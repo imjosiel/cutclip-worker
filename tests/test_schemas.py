@@ -3,7 +3,6 @@ from schemas import CreateJobPayload, JobStatusEnum, JobStatusProgressPayload, R
 
 def test_create_job_payload_defaults():
     payload = CreateJobPayload(job_id="abc", video_url_or_path="/videos/x.mp4")
-    assert payload.target_cut_count == 10
     assert payload.style_config.subtitle_color == "#00FF00"
 
 

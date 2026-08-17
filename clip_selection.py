@@ -34,6 +34,16 @@ WEIGHTS = {
 }
 MAX_TEMPORAL_IOU = 0.40
 
+# Não pedimos um número fixo de cortes ao modelo — cada vídeo tem uma
+# quantidade diferente de trechos que genuinamente valem a pena, e forçar um
+# alvo (ex: "gere 10") faz o modelo inventar corte fraco só pra completar a
+# cota. Em vez disso, o modelo propõe quantos achar que existem de verdade, e
+# aqui só barramos o que não atinge uma nota mínima de qualidade.
+# MAX_CANDIDATES é só uma proteção de sanidade (custo/tempo de render), não
+# uma meta comunicada ao modelo.
+MIN_QUALITY_SCORE = 0.5
+MAX_CANDIDATES = 20
+
 _CLIP_PARAMETERS_SCHEMA = {
     "type": "object",
     "properties": {
@@ -106,10 +116,10 @@ def _compute_duration_score(duration_sec: float) -> float:
     return math.exp(-((duration_sec - DURATION_TARGET_IDEAL_SEC) ** 2) / (2 * (DURATION_SIGMA_SEC ** 2)))
 
 
-def _deduplicate_and_diversify(candidates: List[ClipCandidate], target_cut_count: int) -> List[ClipCandidate]:
+def _deduplicate_and_diversify(candidates: List[ClipCandidate]) -> List[ClipCandidate]:
     selected: List[ClipCandidate] = []
     for cand in candidates:
-        if len(selected) >= target_cut_count:
+        if len(selected) >= MAX_CANDIDATES:
             break
         overlaps = False
         for sel in selected:
@@ -126,7 +136,7 @@ def _deduplicate_and_diversify(candidates: List[ClipCandidate], target_cut_count
     return selected
 
 
-def _build_user_prompt(transcript: TranscriptArtifact, target_cut_count: int) -> str:
+def _build_user_prompt(transcript: TranscriptArtifact) -> str:
     transcript_text = _format_transcript_for_prompt(transcript)
     min_sec = int(config.TARGET_CLIP_MIN_SEC)
     ideal_sec = int(DURATION_TARGET_IDEAL_SEC)
@@ -134,15 +144,19 @@ def _build_user_prompt(transcript: TranscriptArtifact, target_cut_count: int) ->
         f"Transcrição com timestamps em segundos, de um vídeo de "
         f"{transcript.duration_sec:.0f}s ({transcript.language}):\n\n"
         f"{transcript_text}\n\n"
-        f"Identifique até {target_cut_count} trechos que funcionam sozinhos "
-        "como cortes curtos: cada um precisa ter um gancho nos primeiros "
-        "segundos, fazer sentido sem contexto externo, e fechar uma ideia "
-        "(início e fim limpos). Cada corte precisa durar pelo menos "
-        f"{min_sec} segundos — o ideal é ficar perto de {ideal_sec} segundos, "
-        "com espaço de verdade pra desenvolver o argumento (contexto, "
-        "desenvolvimento e conclusão), não só uma frase solta de poucos "
-        "segundos. Não invente conteúdo fora da transcrição. start_sec e "
-        "end_sec devem corresponder aos timestamps fornecidos."
+        "Identifique TODOS os trechos que genuinamente funcionam sozinhos "
+        "como corte curto — pode ser 1, pode ser 15, depende só de quanto "
+        "conteúdo forte esse vídeo específico realmente tem. Não force um "
+        "número: não invente corte fraco só pra preencher quantidade, e não "
+        "deixe de fora um corte bom só porque já achou vários. Cada trecho "
+        "precisa ter um gancho nos primeiros segundos, fazer sentido sem "
+        "contexto externo, e fechar uma ideia (início e fim limpos). Cada "
+        f"corte precisa durar pelo menos {min_sec} segundos — o ideal é "
+        f"ficar perto de {ideal_sec} segundos, com espaço de verdade pra "
+        "desenvolver o argumento (contexto, desenvolvimento e conclusão), "
+        "não só uma frase solta de poucos segundos. Não invente conteúdo "
+        "fora da transcrição. start_sec e end_sec devem corresponder aos "
+        "timestamps fornecidos."
     )
 
 
@@ -205,8 +219,8 @@ def _call_openai_compatible(client: Any, prompt: str) -> List[Dict[str, Any]]:
     return arguments.get("clips", [])
 
 
-def _call_llm(transcript: TranscriptArtifact, target_cut_count: int, client: Any, provider: str) -> List[Dict[str, Any]]:
-    prompt = _build_user_prompt(transcript, target_cut_count)
+def _call_llm(transcript: TranscriptArtifact, client: Any, provider: str) -> List[Dict[str, Any]]:
+    prompt = _build_user_prompt(transcript)
     if provider == "anthropic":
         return _call_anthropic(client, prompt)
     return _call_openai_compatible(client, prompt)
@@ -214,7 +228,6 @@ def _call_llm(transcript: TranscriptArtifact, target_cut_count: int, client: Any
 
 def select_clip_candidates(
     transcript: TranscriptArtifact,
-    target_cut_count: int,
     artifacts_dir: Optional[Path] = None,
     client: Optional[Any] = None,
     provider: Optional[str] = None,
@@ -234,7 +247,7 @@ def select_clip_candidates(
 
     print(f"[Stage 2] Enviando transcrição ({len(transcript.segments)} segmentos) para julgamento por IA "
           f"(provedor: {provider}, modelo: {config.LLM_MODEL})...")
-    raw_clips = _call_llm(transcript, target_cut_count, client, provider)
+    raw_clips = _call_llm(transcript, client, provider)
 
     candidates: List[ClipCandidate] = []
     for i, raw in enumerate(raw_clips):
@@ -281,8 +294,16 @@ def select_clip_candidates(
     if not candidates:
         raise RuntimeError("Nenhum corte válido foi proposto para esse vídeo.")
 
-    candidates.sort(key=lambda c: c.quality_score, reverse=True)
-    final_candidates = _deduplicate_and_diversify(candidates, target_cut_count)
+    good_candidates = [c for c in candidates if c.quality_score >= MIN_QUALITY_SCORE]
+    if not good_candidates:
+        raise RuntimeError(
+            f"{len(candidates)} corte(s) propostos, mas nenhum atingiu a nota "
+            f"mínima de qualidade ({MIN_QUALITY_SCORE}) — esse vídeo pode não "
+            "ter um trecho que funcione bem como corte independente."
+        )
+
+    good_candidates.sort(key=lambda c: c.quality_score, reverse=True)
+    final_candidates = _deduplicate_and_diversify(good_candidates)
 
     artifact = CandidatePoolArtifact(
         source_video_path=transcript.source_video_path,

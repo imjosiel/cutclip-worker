@@ -6,7 +6,7 @@ from worker import process_job
 
 
 def _payload():
-    return CreateJobPayload(job_id="test-job-777", video_url_or_path="/videos/test.mkv", target_cut_count=3)
+    return CreateJobPayload(job_id="test-job-777", video_url_or_path="/videos/test.mkv")
 
 
 def test_process_job_publishes_completed_with_cuts_on_success():
