@@ -1,122 +1,116 @@
-import os
+"""Stage 3 — Detecção visual (YOLOv8) + Câmera Virtual para reenquadrar em 9:16.
+
+Antes, essa lógica existia duplicada: `stage3_track.py` calculava
+`camera_keyframes` mas o Stage 4 ignorava esse resultado e rodava a própria
+detecção do zero dentro de `dynamic_body_tracker.py`. Aqui só existe uma
+implementação — o Stage 4 consome os keyframes calculados aqui.
+
+Quando nenhuma pessoa é detectada no quadro (ex: captura de tela de um jogo,
+sem webcam), a câmera cai automaticamente para o centro do frame — não há
+tratamento especial de "modo jogo": o generalismo vem de nunca assumir que
+existe um sujeito específico pra seguir.
+"""
 import json
-import cv2
-import numpy as np
 from pathlib import Path
 from typing import List, Optional
+
+import cv2
+import numpy as np
+
+import config
 from artifact_schemas import (
+    CameraKeyframe,
     CandidatePoolArtifact,
-    ContentCandidate,
-    TrackingArtifact,
+    EditCompositionArtifact,
     FrameTrackingData,
     SubjectBoundingBox,
-    EditCompositionArtifact,
-    CameraKeyframe
+    TrackingArtifact,
 )
 
-# --- ABSTRAÇÃO DO DETECTOR DE SUJEITO / PESSOA ---
-class SubjectDetector:
-    """Interface genérica abstrata para detecção visual de sujeitos no quadro."""
-    def detect_frame(self, frame: np.ndarray) -> List[SubjectBoundingBox]:
-        raise NotImplementedError
+MIN_SUBJECT_AREA_PX = 15000.0
+SAMPLE_STRIDE_FRAMES = 2
+SMOOTHING_WINDOW = 15
 
-class YOLOv8PersonDetector(SubjectDetector):
-    """Implementação concreta de SubjectDetector utilizando YOLOv8 da ultralytics."""
-    def __init__(self, model_name: str = "yolov8n.pt"):
+
+class YOLOv8PersonDetector:
+    def __init__(self, model_path: str = config.YOLO_MODEL_PATH):
         from ultralytics import YOLO
-        self.model = YOLO(model_name)
+        self.model = YOLO(model_path)
 
     def detect_frame(self, frame: np.ndarray) -> List[SubjectBoundingBox]:
-        results = self.model(frame, verbose=False)[0]
+        results = self.model(frame, classes=[0], verbose=False)[0]
         subjects = []
         for box in results.boxes:
-            cls_id = int(box.cls[0])
-            if cls_id == 0:  # 0 = person em COCO dataset
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                conf = float(box.conf[0])
-                cx = float((x1 + x2) / 2.0)
-                cy = float((y1 + y2) / 2.0)
-                subjects.append(SubjectBoundingBox(
-                    class_id=0,
-                    confidence=conf,
-                    bbox=[float(x1), float(y1), float(x2), float(y2)],
-                    center_x=cx,
-                    center_y=cy
-                ))
+            xy = box.xyxy[0].cpu().numpy()
+            area = float((xy[2] - xy[0]) * (xy[3] - xy[1]))
+            if area < MIN_SUBJECT_AREA_PX:
+                continue
+            subjects.append(SubjectBoundingBox(
+                class_id=0,
+                confidence=float(box.conf[0]),
+                bbox=[float(v) for v in xy],
+                center_x=float((xy[0] + xy[2]) / 2.0),
+                center_y=float((xy[1] + xy[3]) / 2.0),
+            ))
         return subjects
 
 
-# --- ABSTRAÇÃO DA CÂMERA VIRTUAL & REFRAMING ---
 class VirtualCamera:
-    """
-    Câmera Virtual para Composição 9:16 (1080x1920).
-    Calcula a posição desejada dos sujeitos e aplica o Gimbal Filter (suavização de trajetória).
-    """
-    def __init__(self, target_aspect_ratio: float = 9.0 / 16.0, smoothing_window: int = 15):
+    """Calcula a trajetória de recorte 9:16, suavizada por média móvel."""
+
+    def __init__(self, target_aspect_ratio: float = 9.0 / 16.0, smoothing_window: int = SMOOTHING_WINDOW):
         self.aspect_ratio = target_aspect_ratio
         self.smoothing_window = smoothing_window
 
-    def compute_camera_keyframes(
-        self,
-        tracking: TrackingArtifact,
-        frame_width: int,
-        frame_height: int
-    ) -> List[CameraKeyframe]:
-        raw_centers_x = []
+    def compute_camera_keyframes(self, tracking: TrackingArtifact, frame_width: int, frame_height: int) -> List[CameraKeyframe]:
         default_cx = frame_width / 2.0
+        raw_centers_x = [
+            f.primary_subject_center_x if f.primary_subject_center_x is not None else default_cx
+            for f in tracking.frames
+        ]
 
-        for f in tracking.frames:
-            if f.primary_subject_center_x is not None:
-                raw_centers_x.append(f.primary_subject_center_x)
-            else:
-                raw_centers_x.append(default_cx)
+        if not raw_centers_x:
+            return []
 
-        # Suavização de trajetória via Média Móvel (Gimbal Filter)
-        kernel = np.ones(self.smoothing_window) / self.smoothing_window
-        smoothed_x = np.convolve(raw_centers_x, kernel, mode='same')
+        window = min(self.smoothing_window, len(raw_centers_x))
+        if window >= 2:
+            kernel = np.ones(window) / window
+            smoothed_x = np.convolve(raw_centers_x, kernel, mode="same")
+        else:
+            smoothed_x = np.array(raw_centers_x)
 
-        # Cálculo da largura e altura de corte 9:16
         crop_h = frame_height
         crop_w = int(crop_h * self.aspect_ratio)
-        max_x = frame_width - crop_w
+        max_x = max(0, frame_width - crop_w)
 
         keyframes = []
         for i, f in enumerate(tracking.frames):
             cx = float(smoothed_x[i])
             left_x = max(0, min(int(cx - crop_w / 2.0), max_x))
-            final_cx = left_x + crop_w / 2.0
-
             keyframes.append(CameraKeyframe(
                 timestamp_sec=f.timestamp_sec,
-                crop_center_x=final_cx,
+                crop_center_x=left_x + crop_w / 2.0,
                 crop_center_y=frame_height / 2.0,
                 crop_width=float(crop_w),
                 crop_height=float(crop_h),
-                zoom_factor=1.0
             ))
-
         return keyframes
 
 
 def run_stage3_track_and_reframe(
     candidate_pool: CandidatePoolArtifact,
     video_path: Path,
-    artifacts_dir: Path
+    artifacts_dir: Path,
 ) -> List[EditCompositionArtifact]:
-    """
-    Stage 3 — Computer Vision & Reframing:
-    Executa a detecção de pessoas (YOLOv8) e calcula a trajetória da Câmera Virtual
-    APENAS nos candidatos selecionados no Stage 2.
-    """
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     edits_list: List[EditCompositionArtifact] = []
 
-    detector: Optional[SubjectDetector] = None
+    detector: Optional[YOLOv8PersonDetector] = None
     try:
-        detector = YOLOv8PersonDetector("yolov8n.pt")
+        detector = YOLOv8PersonDetector()
         print("[Stage 3] Detector YOLOv8 inicializado com sucesso.")
     except Exception as e:
-        print(f"[!] Erro ao inicializar YOLOv8: {e}. Usando enquadramento central como fallback.")
+        print(f"[!] Erro ao inicializar YOLOv8 ({e}). Usando enquadramento central como fallback.")
 
     cap = cv2.VideoCapture(str(video_path))
     frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 1920
@@ -131,7 +125,6 @@ def run_stage3_track_and_reframe(
         tracking_json_path = artifacts_dir / f"tracking_{cand_id}.json"
         edits_json_path = artifacts_dir / f"edit_{cand_id}.json"
 
-        # Se os artefatos de tracking e edit já existem em cache, recarrega
         if tracking_json_path.exists() and edits_json_path.exists():
             print(f"[Stage 3] Artefatos {cand_id} encontrados em cache. Recarregando...")
             with open(edits_json_path, "r", encoding="utf-8") as f:
@@ -140,7 +133,6 @@ def run_stage3_track_and_reframe(
 
         print(f"[Stage 3] Processando visão computacional para {cand_id} ({cand.start_sec:.1f}s a {cand.end_sec:.1f}s)...")
 
-        # Inspeciona frames do candidato
         cap = cv2.VideoCapture(str(video_path))
         start_frame = int(cand.start_sec * fps)
         end_frame = int(cand.end_sec * fps)
@@ -149,27 +141,19 @@ def run_stage3_track_and_reframe(
         frame_index = start_frame
         frames_tracking: List[FrameTrackingData] = []
 
-        # Amostragem de frames (a cada 2 frames para alta velocidade)
-        step_frames = 2
         while cap.isOpened() and frame_index < end_frame:
             ret, frame = cap.read()
             if not ret:
                 break
 
-            if (frame_index - start_frame) % step_frames == 0:
-                t_sec = frame_index / fps
+            if (frame_index - start_frame) % SAMPLE_STRIDE_FRAMES == 0:
                 detected_subjects = detector.detect_frame(frame) if detector else []
-                
-                primary_cx = None
-                if detected_subjects:
-                    # Seleciona a pessoa com maior confiança/tamanho
-                    primary_cx = detected_subjects[0].center_x
-
+                primary_cx = detected_subjects[0].center_x if detected_subjects else None
                 frames_tracking.append(FrameTrackingData(
                     frame_index=frame_index,
-                    timestamp_sec=t_sec,
+                    timestamp_sec=frame_index / fps,
                     detected_subjects=detected_subjects,
-                    primary_subject_center_x=primary_cx
+                    primary_subject_center_x=primary_cx,
                 ))
 
             frame_index += 1
@@ -180,18 +164,12 @@ def run_stage3_track_and_reframe(
             candidate_id=cand_id,
             fps=fps,
             total_frames=len(frames_tracking),
-            frames=frames_tracking
+            frames=frames_tracking,
         )
-
-        # Salva tracking.json
         with open(tracking_json_path, "w", encoding="utf-8") as f:
             f.write(tracking_artifact.model_dump_json(indent=2))
 
-        # Calcula trajetória da Câmera Virtual
         camera_keyframes = camera.compute_camera_keyframes(tracking_artifact, frame_width, frame_height)
-
-        output_mp4_name = f"Corte_{cand_id}_{video_path.stem}_OpusClipStyle.mp4"
-        output_xml_name = f"Corte_{cand_id}_{video_path.stem}_Timeline.xml"
 
         edit_artifact = EditCompositionArtifact(
             candidate_id=cand_id,
@@ -199,14 +177,13 @@ def run_stage3_track_and_reframe(
             subtitle_style={
                 "font": "Arial Black",
                 "highlight_color": "#00FF00",
-                "vertical_position": 1620
+                "vertical_position": 1620,
             },
             camera_keyframes=camera_keyframes,
-            output_mp4_filename=output_mp4_name,
-            output_xml_filename=output_xml_name
+            fps=fps,
+            output_mp4_filename=f"Corte_{cand_id}_{video_path.stem}.mp4",
+            output_xml_filename=f"Corte_{cand_id}_{video_path.stem}.xml",
         )
-
-        # Salva edits.json
         with open(edits_json_path, "w", encoding="utf-8") as f:
             f.write(edit_artifact.model_dump_json(indent=2))
 

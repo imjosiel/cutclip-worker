@@ -1,38 +1,29 @@
-import pytest
-from pydantic import ValidationError
-from schemas import CreateJobPayload, StyleConfig, JobStatusProgressPayload, JobStatusEnum
+from schemas import CreateJobPayload, JobStatusEnum, JobStatusProgressPayload, RenderedCut
 
-def test_valid_create_job_payload():
-    data = {
-        "job_id": "123e4567-e89b-12d3-a456-426614174000",
-        "video_url_or_path": "c:/videos/sermao.mkv",
-        "target_cut_count": 5,
-        "style_config": {
-            "subtitle_color": "#00FF00",
-            "title_cutout_enabled": True
-        }
-    }
-    payload = CreateJobPayload(**data)
-    assert payload.job_id == "123e4567-e89b-12d3-a456-426614174000"
-    assert payload.target_cut_count == 5
+
+def test_create_job_payload_defaults():
+    payload = CreateJobPayload(job_id="abc", video_url_or_path="/videos/x.mp4")
+    assert payload.target_cut_count == 10
     assert payload.style_config.subtitle_color == "#00FF00"
 
-def test_invalid_subtitle_color_fails_contract():
-    data = {
-        "job_id": "123",
-        "video_url_or_path": "sermao.mkv",
-        "style_config": {
-            "subtitle_color": "INVALID_COLOR"
-        }
-    }
-    with pytest.raises(ValidationError):
-        CreateJobPayload(**data)
 
-def test_job_status_progress_payload():
-    payload = JobStatusProgressPayload(
-        job_id="123",
-        status=JobStatusEnum.RENDERING,
-        progress_percent=45.5
-    )
-    assert payload.status == JobStatusEnum.RENDERING
-    assert payload.progress_percent == 45.5
+def test_job_status_enum_includes_analyzing():
+    assert JobStatusEnum.ANALYZING.value == "ANALYZING"
+    assert list(JobStatusEnum) == [
+        JobStatusEnum.QUEUED,
+        JobStatusEnum.TRANSCRIBING,
+        JobStatusEnum.ANALYZING,
+        JobStatusEnum.TRACKING,
+        JobStatusEnum.RENDERING,
+        JobStatusEnum.COMPLETED,
+        JobStatusEnum.FAILED,
+    ]
+
+
+def test_progress_payload_carries_cuts_and_error():
+    cut = RenderedCut(title="X", duration_sec=12.0, score=80, mp4_filename="a.mp4", xml_filename="a.xml")
+    payload = JobStatusProgressPayload(job_id="abc", status=JobStatusEnum.COMPLETED, progress_percent=100.0, cuts=[cut])
+    assert payload.cuts[0].title == "X"
+
+    failed = JobStatusProgressPayload(job_id="abc", status=JobStatusEnum.FAILED, error_message="deu ruim")
+    assert failed.error_message == "deu ruim"

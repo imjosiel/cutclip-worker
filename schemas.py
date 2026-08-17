@@ -1,14 +1,19 @@
+"""Contratos da fila de jobs — compartilhados (em forma, não em código) com o
+DTO da API NestJS que publica esses jobs no Redis."""
 from enum import Enum
-from typing import Optional, List
-from pydantic import BaseModel, Field, HttpUrl
+from typing import List, Optional
+from pydantic import BaseModel, Field
+
 
 class JobStatusEnum(str, Enum):
     QUEUED = "QUEUED"
     TRANSCRIBING = "TRANSCRIBING"
+    ANALYZING = "ANALYZING"
     TRACKING = "TRACKING"
     RENDERING = "RENDERING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
+
 
 class StyleConfig(BaseModel):
     subtitle_color: str = Field(default="#00FF00", pattern=r"^#[0-9A-Fa-f]{6}$")
@@ -16,16 +21,25 @@ class StyleConfig(BaseModel):
     font_name: str = "Arial Black"
     vertical_position: int = 1620
 
+
 class CreateJobPayload(BaseModel):
     job_id: str
     video_url_or_path: str
     target_cut_count: int = Field(default=10, ge=1, le=50)
     style_config: StyleConfig = Field(default_factory=StyleConfig)
 
+
+class RenderedCut(BaseModel):
+    title: str
+    duration_sec: float
+    score: int
+    mp4_filename: str
+    xml_filename: str
+
+
 class JobStatusProgressPayload(BaseModel):
     job_id: str
     status: JobStatusEnum
     progress_percent: float = Field(default=0.0, ge=0.0, le=100.0)
-    result_mp4_urls: Optional[List[str]] = None
-    result_xml_urls: Optional[List[str]] = None
+    cuts: Optional[List[RenderedCut]] = None
     error_message: Optional[str] = None
