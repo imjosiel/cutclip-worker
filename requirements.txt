@@ -2,6 +2,13 @@ torch>=2.1.0
 torchvision>=0.16.0
 ultralytics>=8.1.0
 faster-whisper>=1.0.0
+# CTranslate2 (motor do faster-whisper) não empacota o runtime CUDA como o
+# torch faz — sem esses dois pacotes, GPUs NVIDIA no Windows/Linux caem no
+# erro "Library cublas64_12.dll is not found or cannot be loaded" na primeira
+# transcrição em device=cuda. O ctranslate2 localiza essas libs sozinho a
+# partir do pacote pip instalado, sem precisar mexer em PATH manualmente.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*
 opencv-python-headless>=4.8.0
 scipy>=1.11.0
 pillow>=10.0.0
