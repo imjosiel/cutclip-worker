@@ -5,7 +5,13 @@ import pytest
 
 import config
 from artifact_schemas import TranscriptArtifact, TranscriptSegment, WordTimestamp
-from clip_selection import DURATION_TARGET_IDEAL_SEC, _build_client, _build_user_prompt, select_clip_candidates
+from clip_selection import (
+    DURATION_TARGET_IDEAL_SEC,
+    _build_client,
+    _build_user_prompt,
+    _suggested_clip_range,
+    select_clip_candidates,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -146,6 +152,27 @@ def test_build_user_prompt_tells_the_model_the_target_duration(monkeypatch):
     prompt = _build_user_prompt(_make_transcript())
     assert "15 segundos" in prompt
     assert f"{int(DURATION_TARGET_IDEAL_SEC)} segundos" in prompt
+
+
+def test_build_user_prompt_gives_a_soft_reference_range_not_an_open_prompt():
+    """Bug real: sem NENHUM número de referência, um modelo local pequeno
+    (Qwen2.5:7b via Ollama) devolveu uma lista vazia de cortes pro mesmo
+    vídeo de 30min que antes tinha proposto um corte válido — instrução
+    totalmente aberta ("proponha quantos achar") confundiu o modelo em vez
+    de liberá-lo. A faixa precisa aparecer no prompt como referência solta,
+    não como meta obrigatória."""
+    prompt = _build_user_prompt(_make_transcript(duration=1800.0))  # 30min
+    low, high = _suggested_clip_range(1800.0)
+    assert f"entre {low} e {high} cortes" in prompt
+    assert "não é uma meta fixa" in prompt
+
+
+def test_suggested_clip_range_scales_with_duration_and_respects_ceiling():
+    assert _suggested_clip_range(180.0) == (1, 3)  # vídeo de 3min: faixa curta
+    assert _suggested_clip_range(1800.0) == (5, 15)  # vídeo de 30min
+    low, high = _suggested_clip_range(4 * 3600.0)  # vídeo de 4h: nunca estoura o teto
+    assert high <= 20
+    assert low <= high
 
 
 def test_select_clip_candidates_filters_out_short_clips(monkeypatch):

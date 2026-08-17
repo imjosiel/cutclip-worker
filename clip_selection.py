@@ -136,22 +136,40 @@ def _deduplicate_and_diversify(candidates: List[ClipCandidate]) -> List[ClipCand
     return selected
 
 
+def _suggested_clip_range(duration_sec: float) -> tuple[int, int]:
+    """Faixa de referência SOLTA pra dar ao modelo algo pra se calibrar —
+    não é um alvo. Um modelo pequeno rodando local se saiu pior com uma
+    instrução totalmente aberta ("proponha quantos achar", sem número
+    nenhum) do que com uma meta fixa: devolveu zero cortes pra um vídeo que,
+    com uma meta numérica, tinha proposto pelo menos 1 bom. A faixa aqui
+    escala com a duração do vídeo em vez de ser fixa, pra não reintroduzir
+    o problema original (forçar "10" em qualquer vídeo)."""
+    duration_min = max(duration_sec / 60.0, 1.0)
+    low = max(1, round(duration_min / 6))
+    high = min(MAX_CANDIDATES, max(low + 2, round(duration_min / 2)))
+    low = min(low, high)
+    return low, high
+
+
 def _build_user_prompt(transcript: TranscriptArtifact) -> str:
     transcript_text = _format_transcript_for_prompt(transcript)
     min_sec = int(config.TARGET_CLIP_MIN_SEC)
     ideal_sec = int(DURATION_TARGET_IDEAL_SEC)
+    low, high = _suggested_clip_range(transcript.duration_sec)
     return (
         f"Transcrição com timestamps em segundos, de um vídeo de "
         f"{transcript.duration_sec:.0f}s ({transcript.language}):\n\n"
         f"{transcript_text}\n\n"
-        "Identifique TODOS os trechos que genuinamente funcionam sozinhos "
-        "como corte curto — pode ser 1, pode ser 15, depende só de quanto "
-        "conteúdo forte esse vídeo específico realmente tem. Não force um "
-        "número: não invente corte fraco só pra preencher quantidade, e não "
-        "deixe de fora um corte bom só porque já achou vários. Cada trecho "
-        "precisa ter um gancho nos primeiros segundos, fazer sentido sem "
-        "contexto externo, e fechar uma ideia (início e fim limpos). Cada "
-        f"corte precisa durar pelo menos {min_sec} segundos — o ideal é "
+        "Identifique os trechos que genuinamente funcionam sozinhos como "
+        f"corte curto. Como referência, um vídeo desse tamanho costuma "
+        f"render entre {low} e {high} cortes bons — mas isso não é uma "
+        "meta fixa: proponha menos se o conteúdo não sustentar tantos, ou "
+        "mais se sustentar. Não invente corte fraco só pra bater um "
+        "número, e não deixe de fora um corte bom só porque já achou "
+        "vários. Cada trecho precisa ter um gancho nos primeiros segundos, "
+        "fazer sentido sem contexto externo, e fechar uma ideia (início e "
+        "fim limpos). Cada corte precisa durar pelo menos "
+        f"{min_sec} segundos — o ideal é "
         f"ficar perto de {ideal_sec} segundos, com espaço de verdade pra "
         "desenvolver o argumento (contexto, desenvolvimento e conclusão), "
         "não só uma frase solta de poucos segundos. Não invente conteúdo "
