@@ -53,6 +53,16 @@ Um job é publicado na fila `opusclip:media_jobs` do Redis (feito pela API,
 veja `cutclip-api`) no formato de `schemas.CreateJobPayload`. O progresso é
 publicado em `opusclip:events:{job_id}`.
 
+### GPU (Stage 1 — Faster-Whisper)
+
+`nvidia-cublas-cu12`/`nvidia-cudnn-cu12` no `requirements.txt` já cobrem o
+runtime CUDA que o Faster-Whisper precisa — não é o mesmo runtime que o
+`torch` usa (ele empacota o dele junto). Se mesmo assim aparecer `Library
+cublas64_12.dll is not found or cannot be loaded` ao transcrever, confirme
+que os pacotes `nvidia-*` foram instalados no mesmo venv (`pip list | grep
+nvidia` / `pip list | findstr nvidia` no Windows) e que a versão do driver
+NVIDIA suporta CUDA 12.
+
 ## Testes
 
 ```bash
