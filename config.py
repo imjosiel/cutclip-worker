@@ -11,8 +11,19 @@ REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 QUEUE_NAME = os.getenv("QUEUE_NAME", "opusclip:media_jobs")
 
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+# "anthropic" (padrão) ou "openai_compatible" — cobre qualquer provedor que
+# fale a API de chat completions da OpenAI: Groq, Ollama local, LM Studio,
+# OpenRouter, vLLM, etc.
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic")
 LLM_MODEL = os.getenv("LLM_MODEL", "claude-sonnet-5")
+
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+
+# Usados quando LLM_PROVIDER=openai_compatible.
+# Groq:   LLM_BASE_URL=https://api.groq.com/openai/v1, LLM_API_KEY=<sua key da Groq>
+# Ollama: LLM_BASE_URL=http://localhost:11434/v1, LLM_API_KEY pode ficar vazio
+LLM_API_KEY = os.getenv("LLM_API_KEY", "")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")
 
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "./output")).resolve()
 MODEL_CACHE_DIR = Path(os.getenv("MODEL_CACHE_DIR", "./models")).resolve()

@@ -34,38 +34,55 @@ WEIGHTS = {
 }
 MAX_TEMPORAL_IOU = 0.40
 
-_PROPOSE_CLIPS_TOOL = {
-    "name": "propose_clips",
-    "description": (
-        "Propõe os melhores trechos autossuficientes de uma transcrição para "
-        "virarem cortes curtos de vídeo vertical (TikTok/Shorts/Reels)."
-    ),
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "clips": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "start_sec": {"type": "number", "description": "Início do corte, em segundos, igual a um timestamp da transcrição."},
-                        "end_sec": {"type": "number", "description": "Fim do corte, em segundos, igual a um timestamp da transcrição."},
-                        "title": {"type": "string", "description": "Título curto e específico para ESSE trecho (até ~60 caracteres). Nunca um rótulo genérico."},
-                        "reason": {"type": "string", "description": "Por que esse trecho funciona sozinho como corte (1 frase)."},
-                        "hook_strength": {"type": "number", "minimum": 0, "maximum": 1},
-                        "payoff_clarity": {"type": "number", "minimum": 0, "maximum": 1},
-                        "context_independence": {"type": "number", "minimum": 0, "maximum": 1},
-                        "substance_density": {"type": "number", "minimum": 0, "maximum": 1},
-                    },
-                    "required": [
-                        "start_sec", "end_sec", "title", "reason",
-                        "hook_strength", "payoff_clarity",
-                        "context_independence", "substance_density",
-                    ],
+_CLIP_PARAMETERS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "clips": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start_sec": {"type": "number", "description": "Início do corte, em segundos, igual a um timestamp da transcrição."},
+                    "end_sec": {"type": "number", "description": "Fim do corte, em segundos, igual a um timestamp da transcrição."},
+                    "title": {"type": "string", "description": "Título curto e específico para ESSE trecho (até ~60 caracteres). Nunca um rótulo genérico."},
+                    "reason": {"type": "string", "description": "Por que esse trecho funciona sozinho como corte (1 frase)."},
+                    "hook_strength": {"type": "number", "minimum": 0, "maximum": 1},
+                    "payoff_clarity": {"type": "number", "minimum": 0, "maximum": 1},
+                    "context_independence": {"type": "number", "minimum": 0, "maximum": 1},
+                    "substance_density": {"type": "number", "minimum": 0, "maximum": 1},
                 },
+                "required": [
+                    "start_sec", "end_sec", "title", "reason",
+                    "hook_strength", "payoff_clarity",
+                    "context_independence", "substance_density",
+                ],
             },
         },
-        "required": ["clips"],
+    },
+    "required": ["clips"],
+}
+
+_TOOL_NAME = "propose_clips"
+_TOOL_DESCRIPTION = (
+    "Propõe os melhores trechos autossuficientes de uma transcrição para "
+    "virarem cortes curtos de vídeo vertical (TikTok/Shorts/Reels)."
+)
+
+# Anthropic usa seu próprio formato de tool ("input_schema" na raiz).
+_ANTHROPIC_TOOL = {
+    "name": _TOOL_NAME,
+    "description": _TOOL_DESCRIPTION,
+    "input_schema": _CLIP_PARAMETERS_SCHEMA,
+}
+
+# Formato de function-calling da OpenAI — falado por Groq, Ollama, LM Studio,
+# OpenRouter, vLLM e qualquer outro backend "OpenAI-compatible".
+_OPENAI_TOOL = {
+    "type": "function",
+    "function": {
+        "name": _TOOL_NAME,
+        "description": _TOOL_DESCRIPTION,
+        "parameters": _CLIP_PARAMETERS_SCHEMA,
     },
 }
 
@@ -109,26 +126,51 @@ def _deduplicate_and_diversify(candidates: List[ClipCandidate], target_cut_count
     return selected
 
 
-def _call_llm(transcript: TranscriptArtifact, target_cut_count: int, client: Any) -> List[Dict[str, Any]]:
+def _build_user_prompt(transcript: TranscriptArtifact, target_cut_count: int) -> str:
     transcript_text = _format_transcript_for_prompt(transcript)
+    return (
+        f"Transcrição com timestamps em segundos, de um vídeo de "
+        f"{transcript.duration_sec:.0f}s ({transcript.language}):\n\n"
+        f"{transcript_text}\n\n"
+        f"Identifique até {target_cut_count} trechos que funcionam sozinhos "
+        "como cortes curtos: cada um precisa ter um gancho nos primeiros "
+        "segundos, fazer sentido sem contexto externo, e fechar uma ideia "
+        "(início e fim limpos). Não invente conteúdo fora da transcrição. "
+        "start_sec e end_sec devem corresponder aos timestamps fornecidos."
+    )
+
+
+def _build_client(provider: str) -> Any:
+    if provider == "anthropic":
+        if not config.ANTHROPIC_API_KEY:
+            raise RuntimeError(
+                "ANTHROPIC_API_KEY não configurada — necessária para o Stage 2 "
+                "(seleção semântica de cortes) julgar a transcrição."
+            )
+        from anthropic import Anthropic
+        return Anthropic(api_key=config.ANTHROPIC_API_KEY)
+
+    if provider == "openai_compatible":
+        if not config.LLM_BASE_URL:
+            raise RuntimeError(
+                "LLM_BASE_URL não configurada — obrigatória com "
+                "LLM_PROVIDER=openai_compatible (ex: https://api.groq.com/openai/v1 "
+                "pra Groq, http://localhost:11434/v1 pra um Ollama local)."
+            )
+        from openai import OpenAI
+        # Servidores locais (Ollama, LM Studio) não exigem uma key de verdade.
+        return OpenAI(api_key=config.LLM_API_KEY or "not-needed", base_url=config.LLM_BASE_URL)
+
+    raise ValueError(f"LLM_PROVIDER desconhecido: {provider!r} (use 'anthropic' ou 'openai_compatible')")
+
+
+def _call_anthropic(client: Any, prompt: str) -> List[Dict[str, Any]]:
     response = client.messages.create(
         model=config.LLM_MODEL,
         max_tokens=4096,
-        tools=[_PROPOSE_CLIPS_TOOL],
-        tool_choice={"type": "tool", "name": "propose_clips"},
-        messages=[{
-            "role": "user",
-            "content": (
-                f"Transcrição com timestamps em segundos, de um vídeo de "
-                f"{transcript.duration_sec:.0f}s ({transcript.language}):\n\n"
-                f"{transcript_text}\n\n"
-                f"Identifique até {target_cut_count} trechos que funcionam sozinhos "
-                "como cortes curtos: cada um precisa ter um gancho nos primeiros "
-                "segundos, fazer sentido sem contexto externo, e fechar uma ideia "
-                "(início e fim limpos). Não invente conteúdo fora da transcrição. "
-                "start_sec e end_sec devem corresponder aos timestamps fornecidos."
-            ),
-        }],
+        tools=[_ANTHROPIC_TOOL],
+        tool_choice={"type": "tool", "name": _TOOL_NAME},
+        messages=[{"role": "user", "content": prompt}],
     )
 
     tool_use = next((b for b in response.content if getattr(b, "type", None) == "tool_use"), None)
@@ -137,11 +179,39 @@ def _call_llm(transcript: TranscriptArtifact, target_cut_count: int, client: Any
     return tool_use.input.get("clips", [])
 
 
+def _call_openai_compatible(client: Any, prompt: str) -> List[Dict[str, Any]]:
+    response = client.chat.completions.create(
+        model=config.LLM_MODEL,
+        tools=[_OPENAI_TOOL],
+        tool_choice={"type": "function", "function": {"name": _TOOL_NAME}},
+        messages=[{"role": "user", "content": prompt}],
+    )
+
+    tool_calls = response.choices[0].message.tool_calls
+    if not tool_calls:
+        raise RuntimeError("O modelo de seleção de cortes não retornou nenhuma proposta.")
+
+    try:
+        arguments = json.loads(tool_calls[0].function.arguments)
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"O modelo retornou argumentos de tool inválidos: {e}") from e
+
+    return arguments.get("clips", [])
+
+
+def _call_llm(transcript: TranscriptArtifact, target_cut_count: int, client: Any, provider: str) -> List[Dict[str, Any]]:
+    prompt = _build_user_prompt(transcript, target_cut_count)
+    if provider == "anthropic":
+        return _call_anthropic(client, prompt)
+    return _call_openai_compatible(client, prompt)
+
+
 def select_clip_candidates(
     transcript: TranscriptArtifact,
     target_cut_count: int,
     artifacts_dir: Optional[Path] = None,
     client: Optional[Any] = None,
+    provider: Optional[str] = None,
 ) -> CandidatePoolArtifact:
     if not transcript.segments:
         raise ValueError("Transcrição vazia — não é possível selecionar cortes sem fala reconhecida.")
@@ -152,17 +222,13 @@ def select_clip_candidates(
         with open(cache_path, "r", encoding="utf-8") as f:
             return CandidatePoolArtifact(**json.load(f))
 
+    provider = provider or config.LLM_PROVIDER
     if client is None:
-        if not config.ANTHROPIC_API_KEY:
-            raise RuntimeError(
-                "ANTHROPIC_API_KEY não configurada — necessária para o Stage 2 "
-                "(seleção semântica de cortes) julgar a transcrição."
-            )
-        from anthropic import Anthropic
-        client = Anthropic(api_key=config.ANTHROPIC_API_KEY)
+        client = _build_client(provider)
 
-    print(f"[Stage 2] Enviando transcrição ({len(transcript.segments)} segmentos) para julgamento por IA...")
-    raw_clips = _call_llm(transcript, target_cut_count, client)
+    print(f"[Stage 2] Enviando transcrição ({len(transcript.segments)} segmentos) para julgamento por IA "
+          f"(provedor: {provider}, modelo: {config.LLM_MODEL})...")
+    raw_clips = _call_llm(transcript, target_cut_count, client, provider)
 
     candidates: List[ClipCandidate] = []
     for i, raw in enumerate(raw_clips):

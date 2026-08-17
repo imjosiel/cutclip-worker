@@ -14,8 +14,25 @@ específicas de um tipo de vídeo.
 1. **Transcrição** (`stage1_transcribe.py`) — Faster-Whisper, idioma
    autodetectado, timestamps palavra-por-palavra.
 2. **Seleção de cortes** (`clip_selection.py`) — a transcrição inteira é
-   enviada pra um LLM (Claude), que devolve os melhores trechos com título,
-   justificativa e notas de gancho/contexto/substância/fechamento.
+   enviada pra um LLM, que devolve os melhores trechos com título,
+   justificativa e notas de gancho/contexto/substância/fechamento. Por
+   padrão usa Claude (Anthropic), mas qualquer backend que fale a API de
+   function-calling da OpenAI funciona — Groq (grátis) ou Ollama local,
+   por exemplo. Veja `.env.example`:
+   ```bash
+   # Groq (grátis, só precisa de conta em console.groq.com)
+   LLM_PROVIDER=openai_compatible
+   LLM_BASE_URL=https://api.groq.com/openai/v1
+   LLM_API_KEY=<sua key da Groq>
+   LLM_MODEL=llama-3.3-70b-versatile
+
+   # Ollama local (sem key nenhuma, precisa `ollama pull llama3.1` antes)
+   LLM_PROVIDER=openai_compatible
+   LLM_BASE_URL=http://localhost:11434/v1
+   LLM_MODEL=llama3.1
+   ```
+   Nem todo modelo local lida bem com tool calling estruturado — prefira um
+   modelo conhecido por suportar isso (llama3.1, qwen2.5, mistral-nemo).
 3. **Rastreamento visual** (`subject_tracking.py`) — YOLOv8 detecta o sujeito
    principal em cena e calcula a trajetória da câmera virtual pra manter o
    enquadramento 9:16; sem sujeito detectado, cai pra corte central.
