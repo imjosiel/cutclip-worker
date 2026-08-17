@@ -266,6 +266,7 @@ def select_clip_candidates(
     print(f"[Stage 2] Enviando transcrição ({len(transcript.segments)} segmentos) para julgamento por IA "
           f"(provedor: {provider}, modelo: {config.LLM_MODEL})...")
     raw_clips = _call_llm(transcript, client, provider)
+    print(f"[Stage 2] Modelo propôs {len(raw_clips)} candidato(s) bruto(s).")
 
     candidates: List[ClipCandidate] = []
     for i, raw in enumerate(raw_clips):
@@ -274,10 +275,15 @@ def select_clip_candidates(
         duration_sec = end_sec - start_sec
 
         if duration_sec < config.TARGET_CLIP_MIN_SEC or duration_sec > config.TARGET_CLIP_MAX_SEC:
+            print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s, "
+                  f"{duration_sec:.1f}s): fora de [{config.TARGET_CLIP_MIN_SEC:.0f}s, "
+                  f"{config.TARGET_CLIP_MAX_SEC:.0f}s]")
             continue
 
         words = _collect_words_in_range(transcript, start_sec, end_sec)
         if not words:
+            print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s): "
+                  "nenhuma palavra da transcrição cai nesse intervalo")
             continue
 
         hook = float(raw["hook_strength"])
