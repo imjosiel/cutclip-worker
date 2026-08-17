@@ -41,5 +41,5 @@ YOLO_MODEL_PATH = os.getenv("YOLO_MODEL_PATH", "yolov8n.pt")
 # Vazio = deixa o Pillow escolher (tenta DejaVu Sans Bold, cai pro font padrão).
 FONT_PATH = os.getenv("FONT_PATH", "")
 
-TARGET_CLIP_MIN_SEC = float(os.getenv("TARGET_CLIP_MIN_SEC", "4"))
+TARGET_CLIP_MIN_SEC = float(os.getenv("TARGET_CLIP_MIN_SEC", "15"))
 TARGET_CLIP_MAX_SEC = float(os.getenv("TARGET_CLIP_MAX_SEC", "120"))

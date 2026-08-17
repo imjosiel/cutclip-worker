@@ -128,6 +128,8 @@ def _deduplicate_and_diversify(candidates: List[ClipCandidate], target_cut_count
 
 def _build_user_prompt(transcript: TranscriptArtifact, target_cut_count: int) -> str:
     transcript_text = _format_transcript_for_prompt(transcript)
+    min_sec = int(config.TARGET_CLIP_MIN_SEC)
+    ideal_sec = int(DURATION_TARGET_IDEAL_SEC)
     return (
         f"Transcrição com timestamps em segundos, de um vídeo de "
         f"{transcript.duration_sec:.0f}s ({transcript.language}):\n\n"
@@ -135,8 +137,12 @@ def _build_user_prompt(transcript: TranscriptArtifact, target_cut_count: int) ->
         f"Identifique até {target_cut_count} trechos que funcionam sozinhos "
         "como cortes curtos: cada um precisa ter um gancho nos primeiros "
         "segundos, fazer sentido sem contexto externo, e fechar uma ideia "
-        "(início e fim limpos). Não invente conteúdo fora da transcrição. "
-        "start_sec e end_sec devem corresponder aos timestamps fornecidos."
+        "(início e fim limpos). Cada corte precisa durar pelo menos "
+        f"{min_sec} segundos — o ideal é ficar perto de {ideal_sec} segundos, "
+        "com espaço de verdade pra desenvolver o argumento (contexto, "
+        "desenvolvimento e conclusão), não só uma frase solta de poucos "
+        "segundos. Não invente conteúdo fora da transcrição. start_sec e "
+        "end_sec devem corresponder aos timestamps fornecidos."
     )
 
 

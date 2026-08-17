@@ -5,7 +5,15 @@ import pytest
 
 import config
 from artifact_schemas import TranscriptArtifact, TranscriptSegment, WordTimestamp
-from clip_selection import _build_client, select_clip_candidates
+from clip_selection import DURATION_TARGET_IDEAL_SEC, _build_client, _build_user_prompt, select_clip_candidates
+
+
+@pytest.fixture(autouse=True)
+def _relax_min_clip_duration(monkeypatch):
+    """Os fixtures deste arquivo usam janelas de 5s por conveniência — não é
+    o que este arquivo testa. O piso de produção (TARGET_CLIP_MIN_SEC) tem
+    teste dedicado em test_select_clip_candidates_filters_out_short_clips."""
+    monkeypatch.setattr(config, "TARGET_CLIP_MIN_SEC", 1.0)
 
 
 def _make_transcript(duration=120.0):
@@ -128,3 +136,37 @@ def test_build_client_requires_base_url_for_openai_compatible(monkeypatch):
 def test_build_client_rejects_unknown_provider():
     with pytest.raises(ValueError, match="LLM_PROVIDER"):
         _build_client("some_other_provider")
+
+
+def test_build_user_prompt_tells_the_model_the_target_duration(monkeypatch):
+    """Bug real: um vídeo de 30min gerou 10 cortes com 4-7s de média porque o
+    prompt nunca dizia ao modelo qual duração buscar — só o dedup/score de
+    pós-processo levava isso em conta, tarde demais pra mudar o que o LLM
+    propôs. O prompt precisa carregar essa instrução explicitamente."""
+    monkeypatch.setattr(config, "TARGET_CLIP_MIN_SEC", 15.0)
+    prompt = _build_user_prompt(_make_transcript(), target_cut_count=5)
+    assert "15 segundos" in prompt
+    assert f"{int(DURATION_TARGET_IDEAL_SEC)} segundos" in prompt
+
+
+def test_select_clip_candidates_filters_out_short_clips(monkeypatch):
+    monkeypatch.setattr(config, "TARGET_CLIP_MIN_SEC", 15.0)
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 15.0,  # 5s — abaixo do piso, deve ser descartado
+            "title": "Frase solta demais", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+        {
+            "start_sec": 30.0, "end_sec": 72.0,  # 42s — dentro do piso
+            "title": "Corte com espaço pra desenvolver a ideia", "reason": "r",
+            "hook_strength": 0.7, "payoff_clarity": 0.7,
+            "context_independence": 0.7, "substance_density": 0.7,
+        },
+    ]
+    transcript = _make_transcript(duration=120.0)
+    pool = select_clip_candidates(transcript, target_cut_count=5, client=_fake_client(clips))
+
+    assert len(pool.candidates) == 1
+    assert pool.candidates[0].title == "Corte com espaço pra desenvolver a ideia"
