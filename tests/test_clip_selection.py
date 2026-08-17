@@ -1,9 +1,11 @@
+import json
 from types import SimpleNamespace
 
 import pytest
 
+import config
 from artifact_schemas import TranscriptArtifact, TranscriptSegment, WordTimestamp
-from clip_selection import select_clip_candidates
+from clip_selection import _build_client, select_clip_candidates
 
 
 def _make_transcript(duration=120.0):
@@ -24,6 +26,14 @@ def _fake_client(clips):
     tool_use_block = SimpleNamespace(type="tool_use", input={"clips": clips})
     response = SimpleNamespace(content=[tool_use_block])
     client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: response))
+    return client
+
+
+def _fake_openai_compatible_client(clips):
+    tool_call = SimpleNamespace(function=SimpleNamespace(arguments=json.dumps({"clips": clips})))
+    message = SimpleNamespace(tool_calls=[tool_call])
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: response)))
     return client
 
 
@@ -78,3 +88,43 @@ def test_select_clip_candidates_deduplicates_overlapping_windows():
     pool = select_clip_candidates(_make_transcript(), target_cut_count=5, client=_fake_client(clips))
     assert len(pool.candidates) == 1
     assert pool.candidates[0].title == "Corte A"
+
+
+def test_select_clip_candidates_works_with_openai_compatible_provider():
+    """Cobre Groq, Ollama local e qualquer outro backend que fale a API de
+    function-calling da OpenAI — não só a Anthropic."""
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 15.0,
+            "title": "Corte via Groq/Ollama",
+            "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    pool = select_clip_candidates(
+        _make_transcript(),
+        target_cut_count=5,
+        client=_fake_openai_compatible_client(clips),
+        provider="openai_compatible",
+    )
+
+    assert len(pool.candidates) == 1
+    assert pool.candidates[0].title == "Corte via Groq/Ollama"
+
+
+def test_build_client_requires_anthropic_key(monkeypatch):
+    monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        _build_client("anthropic")
+
+
+def test_build_client_requires_base_url_for_openai_compatible(monkeypatch):
+    monkeypatch.setattr(config, "LLM_BASE_URL", "")
+    with pytest.raises(RuntimeError, match="LLM_BASE_URL"):
+        _build_client("openai_compatible")
+
+
+def test_build_client_rejects_unknown_provider():
+    with pytest.raises(ValueError, match="LLM_PROVIDER"):
+        _build_client("some_other_provider")
