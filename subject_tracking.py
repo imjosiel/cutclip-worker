@@ -158,16 +158,29 @@ class VirtualCamera:
         else:
             smoothed_x = raw_x
 
+        # `sendcmd` do ffmpeg não interpola entre comandos -- ele trava numa
+        # posição e pula pra próxima. Com uma trajetória calculada só a cada
+        # SAMPLE_STRIDE_FRAMES (2 frames = 15 atualizações/s num vídeo a
+        # 30fps) e o corte depois ampliado pra 1080px de largura, cada
+        # degrau vira um pulo visível mesmo com a curva por baixo já suave.
+        # Interpola pra frequência nativa do vídeo aqui, não no lado do
+        # render -- assim o crop anda contínuo em vez de aos saltos.
+        sample_ts = np.array([f.timestamp_sec for f in tracking.frames])
+        if tracking.fps > 0 and len(sample_ts) > 1:
+            dense_ts = np.arange(sample_ts[0], sample_ts[-1] + 1e-9, 1.0 / tracking.fps)
+            dense_x = np.interp(dense_ts, sample_ts, smoothed_x)
+        else:
+            dense_ts, dense_x = sample_ts, smoothed_x
+
         crop_h = frame_height
         crop_w = int(crop_h * self.aspect_ratio)
         max_x = max(0, frame_width - crop_w)
 
         keyframes = []
-        for i, f in enumerate(tracking.frames):
-            cx = float(smoothed_x[i])
+        for t, cx in zip(dense_ts, dense_x):
             left_x = max(0, min(int(cx - crop_w / 2.0), max_x))
             keyframes.append(CameraKeyframe(
-                timestamp_sec=f.timestamp_sec,
+                timestamp_sec=float(t),
                 crop_center_x=left_x + crop_w / 2.0,
                 crop_center_y=frame_height / 2.0,
                 crop_width=float(crop_w),
