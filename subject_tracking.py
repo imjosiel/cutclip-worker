@@ -36,14 +36,18 @@ SAMPLE_STRIDE_FRAMES = 2
 # mais devagar a cada nova detecção, o que já filtra parte do jitter do
 # próprio YOLO (a bounding box balança um pouco frame a frame mesmo pra uma
 # pessoa parada) antes desse ruído virar entrada do filtro Savitzky-Golay.
-TRACK_RESPONSIVENESS = 0.18
+TRACK_RESPONSIVENESS = 0.10
 HOLD_DECAY = 0.85
+# Abaixo desse tanto de pixels, a diferença entre a detecção nova e a posição
+# já travada é só a bounding box do YOLO balançando (mesmo um sujeito parado
+# oscila alguns pixels frame a frame) -- ignora, não conta como movimento.
+DEADBAND_PX = 12.0
 # Duração-alvo (em segundos) da janela do filtro Savitzky-Golay -- suaviza a
 # trajetória já rastreada como um estabilizador de gimbal, em vez da simples
 # média móvel anterior que deixava a câmera tremer entre sujeitos detectados.
 # Janela maior = mais suave, ao custo de reagir mais devagar a um corte de
 # cena ou o sujeito se mover rápido de verdade.
-SMOOTHING_WINDOW_SEC = 3.0
+SMOOTHING_WINDOW_SEC = 4.5
 SMOOTHING_POLYORDER = 2
 
 
@@ -114,8 +118,12 @@ class VirtualCamera:
         for f in tracking.frames:
             detected_cx = self._select_subject_cx(f, tracked_cx) if f.detected_subjects else None
             if detected_cx is not None:
-                velocity_cx = TRACK_RESPONSIVENESS * (detected_cx - tracked_cx)
-                tracked_cx += velocity_cx
+                diff = detected_cx - tracked_cx
+                if abs(diff) < DEADBAND_PX:
+                    velocity_cx = 0.0
+                else:
+                    velocity_cx = TRACK_RESPONSIVENESS * diff
+                    tracked_cx += velocity_cx
                 last_known_cx = tracked_cx
             else:
                 # Sem detecção neste frame amostrado: segura a última posição
