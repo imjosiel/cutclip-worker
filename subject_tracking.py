@@ -32,14 +32,19 @@ MIN_SUBJECT_AREA_PX = 15000.0
 SAMPLE_STRIDE_FRAMES = 2
 # Ganho da atualização responsiva por frame amostrado (fração da distância até
 # o sujeito detectado percorrida a cada atualização) e taxa de decaimento da
-# retenção quando a detecção falha por um instante.
-TRACK_RESPONSIVENESS = 0.35
+# retenção quando a detecção falha por um instante. Mais baixo = câmera reage
+# mais devagar a cada nova detecção, o que já filtra parte do jitter do
+# próprio YOLO (a bounding box balança um pouco frame a frame mesmo pra uma
+# pessoa parada) antes desse ruído virar entrada do filtro Savitzky-Golay.
+TRACK_RESPONSIVENESS = 0.18
 HOLD_DECAY = 0.85
 # Duração-alvo (em segundos) da janela do filtro Savitzky-Golay -- suaviza a
 # trajetória já rastreada como um estabilizador de gimbal, em vez da simples
 # média móvel anterior que deixava a câmera tremer entre sujeitos detectados.
-SMOOTHING_WINDOW_SEC = 1.5
-SMOOTHING_POLYORDER = 3
+# Janela maior = mais suave, ao custo de reagir mais devagar a um corte de
+# cena ou o sujeito se mover rápido de verdade.
+SMOOTHING_WINDOW_SEC = 3.0
+SMOOTHING_POLYORDER = 2
 
 
 class YOLOv8PersonDetector:
