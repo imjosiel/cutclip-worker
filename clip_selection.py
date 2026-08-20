@@ -132,18 +132,47 @@ def _collect_words_in_range(transcript: TranscriptArtifact, start_sec: float, en
     return words
 
 
-# Fala corrida (pregação, podcast, aula) raramente tem um fim de frase (. ? !)
-# perto do end_sec proposto -- pode estar a mais de 100s de distância, porque
-# o orador nunca pausa a ponto de o Whisper pontuar. Em vez de perseguir
-# pontuação, procura a maior pausa de respiração entre palavras pra frente do
-# end_sec (nunca pra trás -- encolher cortaria uma palavra que a legenda já
-# ia mostrar) dentro de uma janela curta, e estende até lá.
+# Fim de frase de verdade (. ? !) é o melhor lugar pra terminar um corte --
+# é onde o raciocínio fecha. Procura pra frente do end_sec proposto dentro
+# dessa janela; se achar, vale mais que qualquer pausa de respiração.
+SENTENCE_SNAP_WINDOW_SEC = 30.0
+
+# Concluir a ideia vale mais que bater o teto de duração na régua. Um corte
+# pode passar do máximo da predefinição por até essa proporção SE isso for o
+# que permite terminar numa frase completa -- caso real: um corte de 36.8s
+# (teto 60s) cuja frase só fechava aos 62.9s foi truncado no meio de "que tem
+# falha sim, porque todo mundo tem," por causa de 2.9s. Sem essa folga, o
+# limite numérico ganha do sentido.
+SENTENCE_OVERFLOW_RATIO = 1.25
+
+# Quando não existe fim de frase alcançável (fala 100% corrida, ou
+# transcrição sem pontuação), a respiração é o melhor limite disponível:
+# procura a maior pausa entre palavras pra frente do end_sec (nunca pra trás
+# -- encolher cortaria uma palavra que a legenda já ia mostrar).
 PAUSE_SNAP_WINDOW_SEC = 5.0
 PAUSE_SNAP_MIN_GAP_SEC = 0.3
 
 # Margem de segurança depois do fim calculado do corte -- absorve imprecisão
 # do timestamp de palavra do Whisper (ver select_clip_candidates).
 END_SAFETY_PADDING_SEC = 0.3
+
+
+def _find_sentence_snap_end(
+    segments: List[Any], end_sec: float, start_sec: float, max_allowed_sec: float,
+) -> Optional[float]:
+    """Fim do primeiro segmento terminado em . ? ! a partir de `end_sec`, se
+    couber em `max_allowed_sec`. O PRIMEIRO, não o melhor: é a conclusão mais
+    próxima do que o modelo já quis dizer -- ir além disso começaria a
+    emendar o assunto seguinte."""
+    window_end = end_sec + SENTENCE_SNAP_WINDOW_SEC
+    for seg in segments:
+        if seg.end <= end_sec:
+            continue
+        if seg.end > window_end:
+            return None
+        if seg.text.strip()[-1:] in ".?!":
+            return seg.end if (seg.end - start_sec) <= max_allowed_sec else None
+    return None
 
 
 def _find_pause_snap_end(sorted_words: List[WordTimestamp], end_sec: float) -> float:
@@ -233,8 +262,13 @@ def _build_user_prompt(transcript: TranscriptArtifact, duration_preset: ClipDura
         "número, e não deixe de fora um corte bom só porque já achou "
         "vários. Cada trecho precisa ter um gancho nos primeiros segundos, "
         "fazer sentido sem contexto externo, e fechar uma ideia (início e "
-        "fim limpos). Cada corte precisa durar entre "
-        f"{min_sec} e {max_sec} segundos — o ideal é "
+        "fim limpos). O end_sec é a parte mais importante: ele TEM que cair "
+        "onde o raciocínio termina de verdade, nunca no meio de uma frase ou "
+        "de um argumento em construção. Se o orador ainda está desenvolvendo "
+        "a ideia no ponto que você escolheu, estenda até ele concluir. Vale "
+        "mais um corte alguns segundos mais longo e completo do que um corte "
+        "no tamanho exato que termina no meio do pensamento. Cada corte "
+        f"precisa durar entre {min_sec} e {max_sec} segundos — o ideal é "
         f"ficar perto de {ideal_sec} segundos, com espaço de verdade pra "
         "desenvolver o argumento (contexto, desenvolvimento e conclusão), "
         "não só uma frase solta de poucos segundos. Não invente conteúdo "
@@ -412,13 +446,25 @@ def select_clip_candidates(
         last_word_end = max(w.end for w in words)
         end_sec = min(transcript.duration_sec, max(end_sec, last_word_end))
 
-        # Estende mais um pouco até a maior pausa de respiração próxima, se
-        # isso não estourar o teto de duração da predefinição -- corta numa
-        # folga de silêncio em vez de bem em cima da última palavra incluída.
-        snapped_end = min(transcript.duration_sec, _find_pause_snap_end(sorted_words, end_sec))
-        if snapped_end > end_sec and (snapped_end - start_sec) <= preset.max_sec:
-            end_sec = snapped_end
+        # Termina o corte onde o raciocínio fecha, não onde a régua manda.
+        # Um fim de frase (. ? !) vale mais que uma pausa de respiração, e
+        # vale até estourar um pouco o teto da predefinição pra alcançá-lo
+        # (SENTENCE_OVERFLOW_RATIO) -- do contrário o corte trunca no meio
+        # da ideia por causa de alguns segundos. Só se não houver fim de
+        # frase alcançável é que a respiração vira o limite.
+        effective_max_sec = preset.max_sec
+        sentence_end = _find_sentence_snap_end(
+            transcript.segments, end_sec, start_sec, preset.max_sec * SENTENCE_OVERFLOW_RATIO,
+        )
+        if sentence_end is not None:
+            end_sec = min(transcript.duration_sec, sentence_end)
+            effective_max_sec = preset.max_sec * SENTENCE_OVERFLOW_RATIO
             words = _collect_words_in_range(transcript, start_sec, end_sec)
+        else:
+            snapped_end = min(transcript.duration_sec, _find_pause_snap_end(sorted_words, end_sec))
+            if snapped_end > end_sec and (snapped_end - start_sec) <= preset.max_sec:
+                end_sec = snapped_end
+                words = _collect_words_in_range(transcript, start_sec, end_sec)
 
         # Mesmo batendo exatamente no fim que o Whisper reporta pra última
         # palavra, esse timestamp por si só pode ficar um pouco aquém da
@@ -433,14 +479,14 @@ def select_clip_candidates(
         # candidato que já estourava o preset (e devia ser descartado no
         # filtro logo abaixo) seria cortado até caber artificialmente.
         padded_end = min(transcript.duration_sec, end_sec + END_SAFETY_PADDING_SEC)
-        end_sec = max(end_sec, min(padded_end, start_sec + preset.max_sec))
+        end_sec = max(end_sec, min(padded_end, start_sec + effective_max_sec))
 
         duration_sec = end_sec - start_sec
 
-        if duration_sec < preset.min_sec or duration_sec > preset.max_sec:
+        if duration_sec < preset.min_sec or duration_sec > effective_max_sec:
             print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s, "
                   f"{duration_sec:.1f}s): fora de [{preset.min_sec:.0f}s, "
-                  f"{preset.max_sec:.0f}s]")
+                  f"{effective_max_sec:.0f}s]")
             continue
 
         hook = float(raw["hook_strength"])

@@ -55,6 +55,32 @@ def _transcript_with_pause(word_specs, duration=120.0):
     )
 
 
+def _transcript_with_sentences(seg_specs, duration=600.0, word_dur=0.4):
+    """seg_specs: lista de (start, end, texto) -- a pontuação final do texto
+    é o que marca (ou não) um fim de frase pro snap semântico.
+
+    Preenche cada segmento com palavras curtas de verdade (word_dur), em vez
+    de uma única "palavra" cobrindo o intervalo inteiro: uma palavra de 30s
+    distorceria a extensão-até-o-fim-da-palavra e mascararia o que estes
+    testes querem medir."""
+    segments = []
+    for i, (s, e, text) in enumerate(seg_specs):
+        words = []
+        t = s
+        w = 0
+        while t < e - 1e-9:
+            words.append(WordTimestamp(word=f"S{i}W{w}", start=t, end=min(t + word_dur, e)))
+            t += word_dur
+            w += 1
+        segments.append(TranscriptSegment(id=i, start=s, end=e, text=text, words=words))
+    return TranscriptArtifact(
+        source_video_path="/videos/sentences.mp4",
+        duration_sec=duration,
+        language="pt",
+        segments=segments,
+    )
+
+
 def _fake_client(clips):
     tool_use_block = SimpleNamespace(type="tool_use", input={"clips": clips})
     response = SimpleNamespace(content=[tool_use_block])
@@ -260,6 +286,105 @@ def test_select_clip_candidates_end_padding_never_un_rejects_an_overlong_clip(mo
         select_clip_candidates(
             _make_transcript(duration=120.0), client=_fake_client(clips), duration_preset=ClipDurationPreset.SHORT,
         )
+
+
+def _clip(start_sec, end_sec, title="Corte"):
+    return {
+        "start_sec": start_sec, "end_sec": end_sec, "title": title, "reason": "r",
+        "hook_strength": 0.9, "payoff_clarity": 0.9,
+        "context_independence": 0.9, "substance_density": 0.9,
+    }
+
+
+def test_select_clip_candidates_extends_past_preset_max_to_finish_the_sentence(monkeypatch):
+    """Bug real reportado pelo usuário: um corte terminou em "...um cristão
+    autêntico, que tem falha sim, porque todo mundo tem," -- truncado no meio
+    do raciocínio. Tinha 36.8s num teto de 60s (sobravam 23s!), mas a frase
+    só fechava aos 62.9s: 2.9s além do teto. O limite numérico estava
+    ganhando do sentido. Concluir a ideia tem que valer o estouro."""
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.MEDIUM,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.MEDIUM], min_sec=1.0, max_sec=60.0),
+    )
+    transcript = _transcript_with_sentences([
+        (0.0, 36.0, "o argumento vem vindo,"),
+        (36.0, 40.0, "que tem falha sim,"),
+        (40.0, 62.9, "porque todo mundo tem, ninguém está dizendo o contrário."),
+        (63.5, 70.0, "Assunto totalmente novo aqui."),
+    ])
+
+    pool = select_clip_candidates(transcript, client=_fake_client([_clip(0.0, 38.0)]))
+
+    assert len(pool.candidates) == 1
+    # Estica até 62.9 (fim da frase) mesmo passando dos 60s do preset,
+    # + a margem de segurança de fim.
+    assert pool.candidates[0].end_sec == pytest.approx(62.9 + END_SAFETY_PADDING_SEC)
+
+
+def test_select_clip_candidates_sentence_snap_stops_at_the_first_conclusion(monkeypatch):
+    """Pega o PRIMEIRO fim de frase, não o mais distante -- ir além começaria
+    a emendar o assunto seguinte no corte."""
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.MEDIUM,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.MEDIUM], min_sec=1.0, max_sec=60.0),
+    )
+    transcript = _transcript_with_sentences([
+        (0.0, 20.0, "começo do raciocínio,"),
+        (20.0, 25.0, "e ele fecha aqui."),
+        (25.0, 40.0, "Já é outro assunto, que também fecha."),
+    ])
+
+    pool = select_clip_candidates(transcript, client=_fake_client([_clip(0.0, 21.0)]))
+
+    assert pool.candidates[0].end_sec == pytest.approx(25.0 + END_SAFETY_PADDING_SEC)
+
+
+def test_select_clip_candidates_sentence_snap_respects_the_overflow_ceiling(monkeypatch):
+    """A folga pra concluir a frase é limitada -- um fim de frase longe
+    demais não justifica dobrar o tamanho do corte."""
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.MEDIUM,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.MEDIUM], min_sec=1.0, max_sec=30.0),
+    )
+    # Teto com folga = 30 * 1.25 = 37.5s. A frase só fecha aos 50s.
+    transcript = _transcript_with_sentences([
+        (0.0, 20.0, "raciocínio começando,"),
+        (20.0, 50.0, "e que só vai fechar bem longe daqui."),
+    ])
+
+    pool = select_clip_candidates(transcript, client=_fake_client([_clip(0.0, 21.0)]))
+
+    # Não estica até 50s: fica no fim da palavra + margem, dentro do teto.
+    assert pool.candidates[0].end_sec < 37.5
+
+
+def test_select_clip_candidates_falls_back_to_pause_when_no_sentence_end_is_reachable(monkeypatch):
+    """Fala 100% corrida sem pontuação de fechamento por perto -- aí a
+    respiração volta a ser o melhor limite disponível."""
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.MEDIUM,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.MEDIUM], min_sec=1.0, max_sec=60.0),
+    )
+    transcript = _transcript_with_pause([
+        (10.0, 10.3),
+        (10.5, 10.8),
+        (10.9, 11.2),
+        (14.0, 14.3),  # pausa de 2.8s antes -- o snap de respiração
+    ])
+
+    pool = select_clip_candidates(transcript, client=_fake_client([_clip(10.0, 10.7)]))
+
+    assert pool.candidates[0].end_sec == pytest.approx(11.2 + END_SAFETY_PADDING_SEC)
+
+
+def test_build_user_prompt_tells_the_model_to_end_on_a_complete_thought():
+    prompt = _build_user_prompt(_make_transcript())
+    assert "no meio de uma frase" in prompt
+    assert "end_sec" in prompt
 
 
 def test_select_clip_candidates_rejects_empty_transcript():
