@@ -16,6 +16,7 @@ from typing import List, Optional
 
 import cv2
 import numpy as np
+from scipy.signal import savgol_filter
 
 import config
 from artifact_schemas import (
@@ -29,7 +30,16 @@ from artifact_schemas import (
 
 MIN_SUBJECT_AREA_PX = 15000.0
 SAMPLE_STRIDE_FRAMES = 2
-SMOOTHING_WINDOW = 15
+# Ganho da atualização responsiva por frame amostrado (fração da distância até
+# o sujeito detectado percorrida a cada atualização) e taxa de decaimento da
+# retenção quando a detecção falha por um instante.
+TRACK_RESPONSIVENESS = 0.35
+HOLD_DECAY = 0.85
+# Duração-alvo (em segundos) da janela do filtro Savitzky-Golay -- suaviza a
+# trajetória já rastreada como um estabilizador de gimbal, em vez da simples
+# média móvel anterior que deixava a câmera tremer entre sujeitos detectados.
+SMOOTHING_WINDOW_SEC = 1.5
+SMOOTHING_POLYORDER = 3
 
 
 class YOLOv8PersonDetector:
@@ -56,28 +66,84 @@ class YOLOv8PersonDetector:
 
 
 class VirtualCamera:
-    """Calcula a trajetória de recorte 9:16, suavizada por média móvel."""
+    """Calcula a trajetória de recorte 9:16.
 
-    def __init__(self, target_aspect_ratio: float = 9.0 / 16.0, smoothing_window: int = SMOOTHING_WINDOW):
+    Duas etapas, como uma cabeça de gimbal de cinema: (1) um rastreador
+    responsivo por frame que trava no sujeito mais próximo da posição atual
+    (não "o primeiro que o YOLO listar" -- isso é o que fazia a câmera pular
+    entre pessoas na plateia e tremer) e segura a última posição conhecida
+    quando a detecção falha por um instante (em vez de saltar pro centro do
+    frame); (2) um filtro Savitzky-Golay sobre a trajetória rastreada, que
+    ajusta uma curva suave em vez da média móvel anterior.
+    """
+
+    def __init__(self, target_aspect_ratio: float = 9.0 / 16.0):
         self.aspect_ratio = target_aspect_ratio
-        self.smoothing_window = smoothing_window
+
+    def _select_subject_cx(self, frame: FrameTrackingData, tracked_cx: float) -> Optional[float]:
+        best_score, best_cx = -1.0, None
+        for subj in frame.detected_subjects:
+            x1, y1, x2, y2 = subj.bbox
+            area = (x2 - x1) * (y2 - y1)
+            dist = abs(subj.center_x - tracked_cx)
+            score = area / (1.0 + dist * 0.8)
+            if score > best_score:
+                best_score, best_cx = score, subj.center_x
+        return best_cx
+
+    def _track_trajectory(self, tracking: TrackingArtifact, frame_width: int) -> np.ndarray:
+        default_cx = frame_width / 2.0
+
+        # Pré-carrega a posição inicial a partir do primeiro frame com detecção,
+        # pra câmera já nascer em cima do sujeito em vez de "procurar" nos
+        # primeiros segundos do corte.
+        tracked_cx = default_cx
+        for f in tracking.frames:
+            if f.detected_subjects:
+                tracked_cx = self._select_subject_cx(f, default_cx) or default_cx
+                break
+        last_known_cx = tracked_cx
+
+        velocity_cx = 0.0
+        trajectory = []
+        for f in tracking.frames:
+            detected_cx = self._select_subject_cx(f, tracked_cx) if f.detected_subjects else None
+            if detected_cx is not None:
+                velocity_cx = TRACK_RESPONSIVENESS * (detected_cx - tracked_cx)
+                tracked_cx += velocity_cx
+                last_known_cx = tracked_cx
+            else:
+                # Sem detecção neste frame amostrado: segura a última posição
+                # conhecida em vez de saltar pro centro do frame -- é esse
+                # salto duro que fazia a câmera "se perder" quando o sujeito
+                # saía de quadro por um instante.
+                velocity_cx *= HOLD_DECAY
+                if abs(velocity_cx) < 0.2:
+                    velocity_cx = 0.0
+                    tracked_cx = 0.90 * tracked_cx + 0.10 * last_known_cx
+                else:
+                    tracked_cx += velocity_cx
+            trajectory.append(tracked_cx)
+
+        return np.array(trajectory, dtype=float)
 
     def compute_camera_keyframes(self, tracking: TrackingArtifact, frame_width: int, frame_height: int) -> List[CameraKeyframe]:
-        default_cx = frame_width / 2.0
-        raw_centers_x = [
-            f.primary_subject_center_x if f.primary_subject_center_x is not None else default_cx
-            for f in tracking.frames
-        ]
-
-        if not raw_centers_x:
+        if not tracking.frames:
             return []
 
-        window = min(self.smoothing_window, len(raw_centers_x))
-        if window >= 2:
-            kernel = np.ones(window) / window
-            smoothed_x = np.convolve(raw_centers_x, kernel, mode="same")
+        raw_x = self._track_trajectory(tracking, frame_width)
+
+        samples_per_sec = tracking.fps / SAMPLE_STRIDE_FRAMES if tracking.fps > 0 else 15.0
+        window = int(round(samples_per_sec * SMOOTHING_WINDOW_SEC))
+        if window % 2 == 0:
+            window += 1
+        if window > len(raw_x):
+            window = len(raw_x) if len(raw_x) % 2 == 1 else len(raw_x) - 1
+
+        if window > SMOOTHING_POLYORDER:
+            smoothed_x = savgol_filter(raw_x, window_length=window, polyorder=SMOOTHING_POLYORDER)
         else:
-            smoothed_x = np.array(raw_centers_x)
+            smoothed_x = raw_x
 
         crop_h = frame_height
         crop_w = int(crop_h * self.aspect_ratio)

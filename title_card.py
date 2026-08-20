@@ -69,7 +69,9 @@ def generate_title_card_png(title_text: str, output_png_path: Path, video_w: int
     for idx, line in enumerate(lines):
         lw = line_widths[idx]
         lh = line_heights[idx]
-        draw.text(((video_w - lw) // 2, curr_y), line, font=font, fill=(0, 0, 0, 255))
+        # alpha=0: recorta um "buraco" transparente no retângulo opaco, deixando
+        # o vídeo por trás aparecer através das letras (não é texto preto sólido).
+        draw.text(((video_w - lw) // 2, curr_y), line, font=font, fill=(0, 0, 0, 0))
         curr_y += lh + 16
 
     output_png_path.parent.mkdir(parents=True, exist_ok=True)
