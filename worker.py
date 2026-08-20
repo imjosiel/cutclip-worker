@@ -28,9 +28,10 @@ def process_job(r: redis.Redis, job_payload: CreateJobPayload) -> None:
     cb = make_progress_callback(r, job_id)
     cb(JobStatusEnum.QUEUED, 5.0)
 
-    print(f"\n[+] Executando pipeline de IA no vídeo: {job_payload.video_url_or_path}...")
+    print(f"\n[+] Executando pipeline de IA no vídeo: {job_payload.video_url_or_path} "
+          f"(predefinição de duração: {job_payload.duration_preset.value})...")
     try:
-        cuts = run_pipeline(job_payload.video_url_or_path, cb)
+        cuts = run_pipeline(job_payload.video_url_or_path, cb, duration_preset=job_payload.duration_preset)
     except Exception as e:
         print(f"[!] Job #{job_id} falhou: {e}")
         cb(JobStatusEnum.FAILED, 0.0, error=str(e))

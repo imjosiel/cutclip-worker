@@ -1,9 +1,15 @@
-from schemas import CreateJobPayload, JobStatusEnum, JobStatusProgressPayload, RenderedCut
+from schemas import ClipDurationPreset, CreateJobPayload, JobStatusEnum, JobStatusProgressPayload, RenderedCut
 
 
 def test_create_job_payload_defaults():
     payload = CreateJobPayload(job_id="abc", video_url_or_path="/videos/x.mp4")
     assert payload.style_config.subtitle_color == "#00FF00"
+    assert payload.duration_preset == ClipDurationPreset.MEDIUM
+
+
+def test_create_job_payload_accepts_duration_preset():
+    payload = CreateJobPayload(job_id="abc", video_url_or_path="/videos/x.mp4", duration_preset="extended")
+    assert payload.duration_preset == ClipDurationPreset.EXTENDED
 
 
 def test_job_status_enum_includes_analyzing():

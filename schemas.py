@@ -22,10 +22,22 @@ class StyleConfig(BaseModel):
     vertical_position: int = 1620
 
 
+class ClipDurationPreset(str, Enum):
+    """Predefinições de duração-alvo do corte, no estilo OpusClip -- o
+    usuário escolhe uma faixa no formulário, não segundos exatos. Os valores
+    reais de cada uma (mínimo/ideal/máximo/sigma) vivem em
+    clip_selection.DURATION_PRESETS."""
+    SHORT = "short"  # <30s
+    MEDIUM = "medium"  # 30-60s
+    LONG = "long"  # 60-90s
+    EXTENDED = "extended"  # 90s+
+
+
 class CreateJobPayload(BaseModel):
     job_id: str
     video_url_or_path: str
     style_config: StyleConfig = Field(default_factory=StyleConfig)
+    duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM
 
 
 class RenderedCut(BaseModel):

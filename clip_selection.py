@@ -12,6 +12,7 @@ conteúdo falado: a lógica não sabe nem precisa saber do que se trata.
 """
 import json
 import math
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -22,9 +23,28 @@ from artifact_schemas import (
     TranscriptArtifact,
     WordTimestamp,
 )
+from schemas import ClipDurationPreset
 
-DURATION_TARGET_IDEAL_SEC = 42.0
-DURATION_SIGMA_SEC = 25.0
+
+@dataclass(frozen=True)
+class DurationPresetConfig:
+    min_sec: float
+    ideal_sec: float
+    max_sec: float
+    sigma_sec: float  # controla o quão bruscamente a nota cai longe do ideal
+
+
+# Faixas estilo OpusClip/Opus-like: o usuário escolhe uma predefinição no
+# formulário, não segundos exatos. sigma_sec escala com o tamanho da faixa —
+# uma predefinição mais larga (ex: EXTENDED) tolera mais variação em torno do
+# ideal sem penalizar a nota do candidato.
+DURATION_PRESETS: Dict[ClipDurationPreset, DurationPresetConfig] = {
+    ClipDurationPreset.SHORT: DurationPresetConfig(min_sec=5.0, ideal_sec=18.0, max_sec=30.0, sigma_sec=8.0),
+    ClipDurationPreset.MEDIUM: DurationPresetConfig(min_sec=30.0, ideal_sec=45.0, max_sec=60.0, sigma_sec=10.0),
+    ClipDurationPreset.LONG: DurationPresetConfig(min_sec=60.0, ideal_sec=75.0, max_sec=90.0, sigma_sec=10.0),
+    ClipDurationPreset.EXTENDED: DurationPresetConfig(min_sec=90.0, ideal_sec=135.0, max_sec=240.0, sigma_sec=35.0),
+}
+
 WEIGHTS = {
     "context_independence": 0.25,
     "payoff_clarity": 0.25,
@@ -112,8 +132,8 @@ def _collect_words_in_range(transcript: TranscriptArtifact, start_sec: float, en
     return words
 
 
-def _compute_duration_score(duration_sec: float) -> float:
-    return math.exp(-((duration_sec - DURATION_TARGET_IDEAL_SEC) ** 2) / (2 * (DURATION_SIGMA_SEC ** 2)))
+def _compute_duration_score(duration_sec: float, ideal_sec: float, sigma_sec: float) -> float:
+    return math.exp(-((duration_sec - ideal_sec) ** 2) / (2 * (sigma_sec ** 2)))
 
 
 def _deduplicate_and_diversify(candidates: List[ClipCandidate]) -> List[ClipCandidate]:
@@ -136,26 +156,40 @@ def _deduplicate_and_diversify(candidates: List[ClipCandidate]) -> List[ClipCand
     return selected
 
 
-def _suggested_clip_range(duration_sec: float) -> tuple[int, int]:
+# Duração usada quando a faixa de quantidade sugerida (abaixo) foi calibrada
+# originalmente. Serve só de âncora pra escalar a sugestão pra outras
+# predefinições: um corte-alvo maior implica menos cortes cabendo no mesmo
+# vídeo, e vice-versa.
+_SUGGESTED_RANGE_BASELINE_IDEAL_SEC = 42.0
+
+
+def _suggested_clip_range(duration_sec: float, ideal_clip_sec: float = _SUGGESTED_RANGE_BASELINE_IDEAL_SEC) -> tuple[int, int]:
     """Faixa de referência SOLTA pra dar ao modelo algo pra se calibrar —
     não é um alvo. Um modelo pequeno rodando local se saiu pior com uma
     instrução totalmente aberta ("proponha quantos achar", sem número
     nenhum) do que com uma meta fixa: devolveu zero cortes pra um vídeo que,
     com uma meta numérica, tinha proposto pelo menos 1 bom. A faixa aqui
     escala com a duração do vídeo em vez de ser fixa, pra não reintroduzir
-    o problema original (forçar "10" em qualquer vídeo)."""
+    o problema original (forçar "10" em qualquer vídeo).
+
+    Também escala com `ideal_clip_sec`: um vídeo de 30min sustenta bem mais
+    cortes de 18s (SHORT) do que de 135s (EXTENDED) -- o mesmo conteúdo bom
+    rende menos unidades quando cada uma é maior."""
+    scale = _SUGGESTED_RANGE_BASELINE_IDEAL_SEC / max(ideal_clip_sec, 1.0)
     duration_min = max(duration_sec / 60.0, 1.0)
-    low = max(1, round(duration_min / 6))
-    high = min(MAX_CANDIDATES, max(low + 2, round(duration_min / 2)))
+    low = max(1, round((duration_min / 6) * scale))
+    high = min(MAX_CANDIDATES, max(low + 2, round((duration_min / 2) * scale)))
     low = min(low, high)
     return low, high
 
 
-def _build_user_prompt(transcript: TranscriptArtifact) -> str:
+def _build_user_prompt(transcript: TranscriptArtifact, duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM) -> str:
+    preset = DURATION_PRESETS[duration_preset]
     transcript_text = _format_transcript_for_prompt(transcript)
-    min_sec = int(config.TARGET_CLIP_MIN_SEC)
-    ideal_sec = int(DURATION_TARGET_IDEAL_SEC)
-    low, high = _suggested_clip_range(transcript.duration_sec)
+    min_sec = int(preset.min_sec)
+    ideal_sec = int(preset.ideal_sec)
+    max_sec = int(preset.max_sec)
+    low, high = _suggested_clip_range(transcript.duration_sec, preset.ideal_sec)
     return (
         f"Transcrição com timestamps em segundos, de um vídeo de "
         f"{transcript.duration_sec:.0f}s ({transcript.language}):\n\n"
@@ -168,8 +202,8 @@ def _build_user_prompt(transcript: TranscriptArtifact) -> str:
         "número, e não deixe de fora um corte bom só porque já achou "
         "vários. Cada trecho precisa ter um gancho nos primeiros segundos, "
         "fazer sentido sem contexto externo, e fechar uma ideia (início e "
-        "fim limpos). Cada corte precisa durar pelo menos "
-        f"{min_sec} segundos — o ideal é "
+        "fim limpos). Cada corte precisa durar entre "
+        f"{min_sec} e {max_sec} segundos — o ideal é "
         f"ficar perto de {ideal_sec} segundos, com espaço de verdade pra "
         "desenvolver o argumento (contexto, desenvolvimento e conclusão), "
         "não só uma frase solta de poucos segundos. Não invente conteúdo "
@@ -283,8 +317,8 @@ def _call_ollama_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
     return arguments.get("clips", [])
 
 
-def _call_llm(transcript: TranscriptArtifact, client: Any, provider: str) -> List[Dict[str, Any]]:
-    prompt = _build_user_prompt(transcript)
+def _call_llm(transcript: TranscriptArtifact, client: Any, provider: str, duration_preset: ClipDurationPreset) -> List[Dict[str, Any]]:
+    prompt = _build_user_prompt(transcript, duration_preset)
     if provider == "anthropic":
         return _call_anthropic(client, prompt)
     if provider == "ollama":
@@ -297,13 +331,19 @@ def select_clip_candidates(
     artifacts_dir: Optional[Path] = None,
     client: Optional[Any] = None,
     provider: Optional[str] = None,
+    duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM,
 ) -> CandidatePoolArtifact:
     if not transcript.segments:
         raise ValueError("Transcrição vazia — não é possível selecionar cortes sem fala reconhecida.")
 
-    cache_path = artifacts_dir / "clip_candidates.json" if artifacts_dir else None
+    preset = DURATION_PRESETS[duration_preset]
+
+    # Nome do cache carrega a predefinição -- do contrário, rodar o mesmo
+    # vídeo com uma predefinição de duração diferente recarregaria os
+    # cortes da rodada anterior em vez de pedir uma nova seleção ao modelo.
+    cache_path = artifacts_dir / f"clip_candidates_{duration_preset.value}.json" if artifacts_dir else None
     if cache_path and cache_path.exists():
-        print("[Stage 2] Artefato clip_candidates.json encontrado em cache. Recarregando...")
+        print(f"[Stage 2] Artefato clip_candidates_{duration_preset.value}.json encontrado em cache. Recarregando...")
         with open(cache_path, "r", encoding="utf-8") as f:
             return CandidatePoolArtifact(**json.load(f))
 
@@ -312,8 +352,8 @@ def select_clip_candidates(
         client = _build_client(provider)
 
     print(f"[Stage 2] Enviando transcrição ({len(transcript.segments)} segmentos) para julgamento por IA "
-          f"(provedor: {provider}, modelo: {config.LLM_MODEL})...")
-    raw_clips = _call_llm(transcript, client, provider)
+          f"(provedor: {provider}, modelo: {config.LLM_MODEL}, predefinição: {duration_preset.value})...")
+    raw_clips = _call_llm(transcript, client, provider, duration_preset)
     print(f"[Stage 2] Modelo propôs {len(raw_clips)} candidato(s) bruto(s).")
 
     candidates: List[ClipCandidate] = []
@@ -322,10 +362,10 @@ def select_clip_candidates(
         end_sec = min(transcript.duration_sec, float(raw["end_sec"]))
         duration_sec = end_sec - start_sec
 
-        if duration_sec < config.TARGET_CLIP_MIN_SEC or duration_sec > config.TARGET_CLIP_MAX_SEC:
+        if duration_sec < preset.min_sec or duration_sec > preset.max_sec:
             print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s, "
-                  f"{duration_sec:.1f}s): fora de [{config.TARGET_CLIP_MIN_SEC:.0f}s, "
-                  f"{config.TARGET_CLIP_MAX_SEC:.0f}s]")
+                  f"{duration_sec:.1f}s): fora de [{preset.min_sec:.0f}s, "
+                  f"{preset.max_sec:.0f}s]")
             continue
 
         words = _collect_words_in_range(transcript, start_sec, end_sec)
@@ -338,7 +378,7 @@ def select_clip_candidates(
         payoff = float(raw["payoff_clarity"])
         ctx = float(raw["context_independence"])
         substance = float(raw["substance_density"])
-        dur_score = _compute_duration_score(duration_sec)
+        dur_score = _compute_duration_score(duration_sec, preset.ideal_sec, preset.sigma_sec)
 
         quality_score = (
             ctx * WEIGHTS["context_independence"]

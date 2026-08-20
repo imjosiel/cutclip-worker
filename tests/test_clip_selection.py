@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from types import SimpleNamespace
 
@@ -6,20 +7,25 @@ import pytest
 import config
 from artifact_schemas import TranscriptArtifact, TranscriptSegment, WordTimestamp
 from clip_selection import (
-    DURATION_TARGET_IDEAL_SEC,
+    DURATION_PRESETS,
     _build_client,
     _build_user_prompt,
     _suggested_clip_range,
     select_clip_candidates,
 )
+from schemas import ClipDurationPreset
 
 
 @pytest.fixture(autouse=True)
 def _relax_min_clip_duration(monkeypatch):
     """Os fixtures deste arquivo usam janelas de 5s por conveniência — não é
-    o que este arquivo testa. O piso de produção (TARGET_CLIP_MIN_SEC) tem
-    teste dedicado em test_select_clip_candidates_filters_out_short_clips."""
-    monkeypatch.setattr(config, "TARGET_CLIP_MIN_SEC", 1.0)
+    o que este arquivo testa. O piso de produção (DURATION_PRESETS[...].min_sec)
+    tem teste dedicado em test_select_clip_candidates_filters_out_short_clips."""
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.MEDIUM,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.MEDIUM], min_sec=1.0),
+    )
 
 
 def _make_transcript(duration=120.0):
@@ -205,15 +211,24 @@ def test_build_client_rejects_unknown_provider():
         _build_client("some_other_provider")
 
 
-def test_build_user_prompt_tells_the_model_the_target_duration(monkeypatch):
+def test_build_user_prompt_tells_the_model_the_target_duration():
     """Bug real: um vídeo de 30min gerou 10 cortes com 4-7s de média porque o
     prompt nunca dizia ao modelo qual duração buscar — só o dedup/score de
     pós-processo levava isso em conta, tarde demais pra mudar o que o LLM
     propôs. O prompt precisa carregar essa instrução explicitamente."""
-    monkeypatch.setattr(config, "TARGET_CLIP_MIN_SEC", 15.0)
-    prompt = _build_user_prompt(_make_transcript())
-    assert "15 segundos" in prompt
-    assert f"{int(DURATION_TARGET_IDEAL_SEC)} segundos" in prompt
+    medium = DURATION_PRESETS[ClipDurationPreset.MEDIUM]
+    prompt = _build_user_prompt(_make_transcript())  # predefinição default = MEDIUM
+    assert f"{int(medium.min_sec)} e {int(medium.max_sec)} segundos" in prompt
+    assert f"{int(medium.ideal_sec)} segundos" in prompt
+
+
+def test_build_user_prompt_uses_the_chosen_duration_preset():
+    """A predefinição escolhida pelo usuário no formulário tem que mudar de
+    verdade a instrução mandada pro modelo, não só o pós-filtro."""
+    short = DURATION_PRESETS[ClipDurationPreset.SHORT]
+    prompt = _build_user_prompt(_make_transcript(), ClipDurationPreset.SHORT)
+    assert f"{int(short.min_sec)} e {int(short.max_sec)} segundos" in prompt
+    assert f"{int(short.ideal_sec)} segundos" in prompt
 
 
 def test_build_user_prompt_gives_a_soft_reference_range_not_an_open_prompt():
@@ -223,8 +238,8 @@ def test_build_user_prompt_gives_a_soft_reference_range_not_an_open_prompt():
     totalmente aberta ("proponha quantos achar") confundiu o modelo em vez
     de liberá-lo. A faixa precisa aparecer no prompt como referência solta,
     não como meta obrigatória."""
-    prompt = _build_user_prompt(_make_transcript(duration=1800.0))  # 30min
-    low, high = _suggested_clip_range(1800.0)
+    prompt = _build_user_prompt(_make_transcript(duration=1800.0))  # 30min, predefinição default = MEDIUM
+    low, high = _suggested_clip_range(1800.0, DURATION_PRESETS[ClipDurationPreset.MEDIUM].ideal_sec)
     assert f"entre {low} e {high} cortes" in prompt
     assert "não é uma meta fixa" in prompt
 
@@ -237,8 +252,72 @@ def test_suggested_clip_range_scales_with_duration_and_respects_ceiling():
     assert low <= high
 
 
+def test_suggested_clip_range_scales_inversely_with_preset_duration():
+    """Mesmo vídeo, cortes maiores (EXTENDED) sustentam MENOS unidades que
+    cortes menores (SHORT) -- é o mesmo conteúdo bom, só fatiado diferente."""
+    short = DURATION_PRESETS[ClipDurationPreset.SHORT]
+    extended = DURATION_PRESETS[ClipDurationPreset.EXTENDED]
+
+    short_low, short_high = _suggested_clip_range(1800.0, short.ideal_sec)
+    extended_low, extended_high = _suggested_clip_range(1800.0, extended.ideal_sec)
+
+    assert short_low > extended_low
+    assert short_high > extended_high
+
+
+def test_select_clip_candidates_uses_the_chosen_preset_bounds():
+    """Um corte de 45s passa em MEDIUM (30-60s) mas é descartado em SHORT
+    (5-30s) -- a predefinição tem que mudar o filtro de verdade, não só o
+    texto do prompt."""
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 55.0,  # 45s
+            "title": "Corte médio", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    transcript = _make_transcript(duration=120.0)
+
+    pool = select_clip_candidates(transcript, client=_fake_client(clips), duration_preset=ClipDurationPreset.MEDIUM)
+    assert len(pool.candidates) == 1
+
+    with pytest.raises(RuntimeError):
+        select_clip_candidates(transcript, client=_fake_client(clips), duration_preset=ClipDurationPreset.SHORT)
+
+
+def test_select_clip_candidates_caches_separately_per_preset(tmp_path):
+    """Rodar o mesmo vídeo com duas predefinições não pode devolver os
+    cortes de uma pra outra -- cada uma pede sua própria seleção ao modelo
+    e guarda em cache separado."""
+    transcript = _make_transcript(duration=120.0)
+
+    medium_clips = [{
+        "start_sec": 10.0, "end_sec": 55.0, "title": "Corte medium", "reason": "r",
+        "hook_strength": 0.9, "payoff_clarity": 0.9, "context_independence": 0.9, "substance_density": 0.9,
+    }]
+    short_clips = [{
+        "start_sec": 10.0, "end_sec": 25.0, "title": "Corte short", "reason": "r",
+        "hook_strength": 0.9, "payoff_clarity": 0.9, "context_independence": 0.9, "substance_density": 0.9,
+    }]
+
+    medium_pool = select_clip_candidates(
+        transcript, artifacts_dir=tmp_path, client=_fake_client(medium_clips), duration_preset=ClipDurationPreset.MEDIUM,
+    )
+    short_pool = select_clip_candidates(
+        transcript, artifacts_dir=tmp_path, client=_fake_client(short_clips), duration_preset=ClipDurationPreset.SHORT,
+    )
+
+    assert medium_pool.candidates[0].title == "Corte medium"
+    assert short_pool.candidates[0].title == "Corte short"
+
+
 def test_select_clip_candidates_filters_out_short_clips(monkeypatch):
-    monkeypatch.setattr(config, "TARGET_CLIP_MIN_SEC", 15.0)
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.MEDIUM,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.MEDIUM], min_sec=15.0),
+    )
     clips = [
         {
             "start_sec": 10.0, "end_sec": 15.0,  # 5s — abaixo do piso, deve ser descartado

@@ -27,6 +27,7 @@ from artifact_schemas import (
     SubjectBoundingBox,
     TrackingArtifact,
 )
+from schemas import ClipDurationPreset
 
 MIN_SUBJECT_AREA_PX = 15000.0
 SAMPLE_STRIDE_FRAMES = 2
@@ -193,6 +194,7 @@ def run_stage3_track_and_reframe(
     candidate_pool: CandidatePoolArtifact,
     video_path: Path,
     artifacts_dir: Path,
+    duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM,
 ) -> List[EditCompositionArtifact]:
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     edits_list: List[EditCompositionArtifact] = []
@@ -263,6 +265,12 @@ def run_stage3_track_and_reframe(
 
         camera_keyframes = camera.compute_camera_keyframes(tracking_artifact, frame_width, frame_height)
 
+        # Sufixo de predefinição no nome final -- sem isso, rodar o mesmo
+        # vídeo com duas predefinições de duração diferentes sobrescreveria
+        # os arquivos renderizados de uma predefinição com os da outra.
+        preset_suffix = f"_{duration_preset.value}" if duration_preset else ""
+        clip_name = f"Corte_{cand_id}_{video_path.stem}{preset_suffix}"
+
         edit_artifact = EditCompositionArtifact(
             candidate_id=cand_id,
             title=cand.title,
@@ -273,8 +281,8 @@ def run_stage3_track_and_reframe(
             },
             camera_keyframes=camera_keyframes,
             fps=fps,
-            output_mp4_filename=f"Corte_{cand_id}_{video_path.stem}.mp4",
-            output_xml_filename=f"Corte_{cand_id}_{video_path.stem}.xml",
+            output_mp4_filename=f"{clip_name}.mp4",
+            output_xml_filename=f"{clip_name}.xml",
         )
         with open(edits_json_path, "w", encoding="utf-8") as f:
             f.write(edit_artifact.model_dump_json(indent=2))
