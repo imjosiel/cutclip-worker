@@ -132,6 +132,33 @@ def _collect_words_in_range(transcript: TranscriptArtifact, start_sec: float, en
     return words
 
 
+# Fala corrida (pregação, podcast, aula) raramente tem um fim de frase (. ? !)
+# perto do end_sec proposto -- pode estar a mais de 100s de distância, porque
+# o orador nunca pausa a ponto de o Whisper pontuar. Em vez de perseguir
+# pontuação, procura a maior pausa de respiração entre palavras pra frente do
+# end_sec (nunca pra trás -- encolher cortaria uma palavra que a legenda já
+# ia mostrar) dentro de uma janela curta, e estende até lá.
+PAUSE_SNAP_WINDOW_SEC = 5.0
+PAUSE_SNAP_MIN_GAP_SEC = 0.3
+
+
+def _find_pause_snap_end(sorted_words: List[WordTimestamp], end_sec: float) -> float:
+    window_end = end_sec + PAUSE_SNAP_WINDOW_SEC
+    best_gap = PAUSE_SNAP_MIN_GAP_SEC
+    best_end = end_sec
+    for i in range(len(sorted_words) - 1):
+        word_end = sorted_words[i].end
+        if word_end < end_sec:
+            continue
+        if word_end > window_end:
+            break
+        gap = sorted_words[i + 1].start - word_end
+        if gap > best_gap:
+            best_gap = gap
+            best_end = word_end
+    return best_end
+
+
 def _compute_duration_score(duration_sec: float, ideal_sec: float, sigma_sec: float) -> float:
     return math.exp(-((duration_sec - ideal_sec) ** 2) / (2 * (sigma_sec ** 2)))
 
@@ -356,6 +383,11 @@ def select_clip_candidates(
     raw_clips = _call_llm(transcript, client, provider, duration_preset)
     print(f"[Stage 2] Modelo propôs {len(raw_clips)} candidato(s) bruto(s).")
 
+    sorted_words = sorted(
+        (w for seg in transcript.segments for w in seg.words),
+        key=lambda w: w.start,
+    )
+
     candidates: List[ClipCandidate] = []
     for i, raw in enumerate(raw_clips):
         start_sec = max(0.0, float(raw["start_sec"]))
@@ -375,6 +407,15 @@ def select_clip_candidates(
         # palavra inteira antes de checar os limites de duração.
         last_word_end = max(w.end for w in words)
         end_sec = min(transcript.duration_sec, max(end_sec, last_word_end))
+
+        # Estende mais um pouco até a maior pausa de respiração próxima, se
+        # isso não estourar o teto de duração da predefinição -- corta numa
+        # folga de silêncio em vez de bem em cima da última palavra incluída.
+        snapped_end = min(transcript.duration_sec, _find_pause_snap_end(sorted_words, end_sec))
+        if snapped_end > end_sec and (snapped_end - start_sec) <= preset.max_sec:
+            end_sec = snapped_end
+            words = _collect_words_in_range(transcript, start_sec, end_sec)
+
         duration_sec = end_sec - start_sec
 
         if duration_sec < preset.min_sec or duration_sec > preset.max_sec:

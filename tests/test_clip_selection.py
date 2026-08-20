@@ -42,6 +42,18 @@ def _make_transcript(duration=120.0):
     )
 
 
+def _transcript_with_pause(word_specs, duration=120.0):
+    """word_specs: lista de (start, end) -- monta um único segmento com essas
+    palavras, pra testar o snap de pausa com timings sob controle direto."""
+    words = [WordTimestamp(word=f"W{i}", start=s, end=e) for i, (s, e) in enumerate(word_specs)]
+    return TranscriptArtifact(
+        source_video_path="/videos/pause.mp4",
+        duration_sec=duration,
+        language="pt",
+        segments=[TranscriptSegment(id=0, start=word_specs[0][0], end=word_specs[-1][1], text="fala corrida", words=words)],
+    )
+
+
 def _fake_client(clips):
     tool_use_block = SimpleNamespace(type="tool_use", input={"clips": clips})
     response = SimpleNamespace(content=[tool_use_block])
@@ -129,6 +141,91 @@ def test_select_clip_candidates_word_extension_never_exceeds_video_duration():
 
     assert len(pool.candidates) == 1
     assert pool.candidates[0].end_sec == pytest.approx(12.85)
+
+
+def test_select_clip_candidates_snaps_end_to_a_better_nearby_pause():
+    """Bug real (fala corrida, sem pontuação de fechamento por perto): o
+    corte terminava bem em cima da última palavra proposta, numa pausa
+    medíocre, quando uma pausa bem melhor existia poucos segundos à frente.
+    Vídeo de teste real: pausa de 0.34s no end_sec proposto vs. 0.74s a
+    +3.6s -- o corte devia esticar até lá."""
+    transcript = _transcript_with_pause([
+        (10.0, 10.3),  # A
+        (10.5, 10.8),  # B -- pausa de 0.2s antes (pequena, ignorada)
+        (10.9, 11.2),  # C -- pausa de 0.1s antes (pequena)
+        (14.0, 14.3),  # D -- pausa de 2.8s antes de D (a boa, logo depois de C)
+        (14.3, 14.6),  # E
+    ])
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 10.7,  # cai no meio de B (10.5-10.8)
+            "title": "Corte", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    pool = select_clip_candidates(transcript, client=_fake_client(clips))
+
+    assert len(pool.candidates) == 1
+    cand = pool.candidates[0]
+    # Sem o snap, a extensão de palavra pararia em 10.8 (fim de B). Com o
+    # snap, estica até 11.2 (fim de C, bem antes da pausa de 2.8s).
+    assert cand.end_sec == pytest.approx(11.2)
+    assert {w.word for w in cand.words} == {"W0", "W1", "W2"}  # A, B, C -- D ficou de fora
+
+
+def test_select_clip_candidates_pause_snap_never_shrinks_the_end():
+    """O snap só olha pra FRENTE do end_sec já estendido -- encolher
+    cortaria uma palavra que a legenda já ia mostrar."""
+    transcript = _transcript_with_pause([
+        (10.0, 10.3),  # A -- pausa enorme logo depois (não deve encolher até aqui)
+        (15.0, 15.3),  # B
+        (15.5, 15.8),  # C -- fim do corte cai aqui
+    ])
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 15.6,  # cai no meio de C (15.5-15.8)
+            "title": "Corte", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    pool = select_clip_candidates(transcript, client=_fake_client(clips))
+
+    assert len(pool.candidates) == 1
+    # Extensão de palavra leva a 15.8 (fim de C); não deve encolher pra perto
+    # de A só porque a pausa entre A e B é enorme.
+    assert pool.candidates[0].end_sec == pytest.approx(15.8)
+
+
+def test_select_clip_candidates_pause_snap_respects_preset_max_duration(monkeypatch):
+    """O snap não pode empurrar o corte pra fora do teto da predefinição --
+    nesse caso, deve manter a extensão de palavra e descartar a pausa
+    melhor por estourar o limite."""
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.MEDIUM,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.MEDIUM], min_sec=0.5, max_sec=5.0),
+    )
+    transcript = _transcript_with_pause([
+        (10.0, 10.3),   # A
+        (10.5, 10.8),   # B -- corte proposto cai aqui
+        (14.8, 15.1),   # C -- dentro da janela de 5s, mas esticar até aqui estoura o teto de 5s de duração
+        (18.0, 18.3),   # D -- pausa de 2.9s antes (é o que tornaria o fim de C atraente)
+    ])
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 10.6,  # meio de B
+            "title": "Corte", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+
+    pool = select_clip_candidates(transcript, client=_fake_client(clips))
+
+    assert len(pool.candidates) == 1
+    assert pool.candidates[0].end_sec == pytest.approx(10.8)  # extensão de palavra, não o snap
 
 
 def test_select_clip_candidates_rejects_empty_transcript():
