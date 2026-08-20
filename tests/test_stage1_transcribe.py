@@ -1,9 +1,12 @@
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+import stage1_transcribe
 from stage1_transcribe import run_stage1_transcribe
 
 
@@ -63,3 +66,50 @@ def test_run_stage1_transcribe_reloads_from_cache(existing_video, tmp_path):
 
     mock_load.assert_not_called()
     assert artifact.duration_sec == 5.0
+
+
+def test_register_nvidia_dll_dirs_adds_each_bin_directory(tmp_path, monkeypatch):
+    """Bug real: WhisperModel(...) construía sem erro, mas transcribe()
+    falhava depois com "Library cublas64_12.dll is not found or cannot be
+    loaded" -- o pacote pip estava instalado, a DLL existia em disco, mas a
+    pasta nunca entrava no caminho de busca de DLL do Windows porque nada
+    importa `nvidia.cublas` nesse fluxo (CTranslate2 carrega nativamente).
+    Um segundo bug real pego depois: add_dll_directory() sozinho ainda não
+    bastava -- o CTranslate2 (extensão C++ compilada) só respeitou a DLL
+    depois de também entrar no PATH clássico."""
+    monkeypatch.setattr(stage1_transcribe, "_nvidia_dll_dirs_registered", False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "environ", {"PATH": "C:\\already\\here"})
+
+    nvidia_root = tmp_path / "nvidia"
+    for sub in ("cublas", "cudnn", "cuda_nvrtc"):
+        (nvidia_root / sub / "bin").mkdir(parents=True)
+
+    added = []
+    monkeypatch.setattr(os, "add_dll_directory", lambda p: added.append(p), raising=False)
+
+    expected_dirs = {
+        str(nvidia_root / "cublas" / "bin"),
+        str(nvidia_root / "cudnn" / "bin"),
+        str(nvidia_root / "cuda_nvrtc" / "bin"),
+    }
+
+    # `nvidia` de verdade é um namespace package (__file__ vem None; a
+    # lista de diretórios fica em __path__) -- o fake replica isso.
+    with patch.dict(sys.modules, {"nvidia": SimpleNamespace(__path__=[str(nvidia_root)])}):
+        stage1_transcribe._register_nvidia_dll_dirs()
+
+    assert set(added) == expected_dirs
+    for bin_dir in expected_dirs:
+        assert bin_dir in os.environ["PATH"]
+    assert "C:\\already\\here" in os.environ["PATH"]
+
+
+def test_register_nvidia_dll_dirs_only_runs_once(monkeypatch):
+    monkeypatch.setattr(stage1_transcribe, "_nvidia_dll_dirs_registered", True)
+    calls = []
+    monkeypatch.setattr(os, "add_dll_directory", lambda p: calls.append(p), raising=False)
+
+    stage1_transcribe._register_nvidia_dll_dirs()
+
+    assert calls == []
