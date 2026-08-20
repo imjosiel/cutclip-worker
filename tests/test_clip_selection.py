@@ -8,6 +8,7 @@ import config
 from artifact_schemas import TranscriptArtifact, TranscriptSegment, WordTimestamp
 from clip_selection import (
     DURATION_PRESETS,
+    END_SAFETY_PADDING_SEC,
     _build_client,
     _build_user_prompt,
     _suggested_clip_range,
@@ -121,7 +122,10 @@ def test_select_clip_candidates_extends_end_to_avoid_cutting_off_the_last_word()
     pool = select_clip_candidates(_make_transcript(), client=_fake_client(clips))
 
     assert len(pool.candidates) == 1
-    assert pool.candidates[0].end_sec == pytest.approx(12.9)
+    # + a margem de segurança de fim (END_SAFETY_PADDING_SEC) por cima do
+    # fim exato da palavra -- ver test_..._respects_video_duration_and_preset_max
+    # pra cobertura de quando essa margem precisa ser cortada.
+    assert pool.candidates[0].end_sec == pytest.approx(12.9 + END_SAFETY_PADDING_SEC)
 
 
 def test_select_clip_candidates_word_extension_never_exceeds_video_duration():
@@ -169,8 +173,9 @@ def test_select_clip_candidates_snaps_end_to_a_better_nearby_pause():
     assert len(pool.candidates) == 1
     cand = pool.candidates[0]
     # Sem o snap, a extensão de palavra pararia em 10.8 (fim de B). Com o
-    # snap, estica até 11.2 (fim de C, bem antes da pausa de 2.8s).
-    assert cand.end_sec == pytest.approx(11.2)
+    # snap, estica até 11.2 (fim de C, bem antes da pausa de 2.8s) + a
+    # margem de segurança de fim por cima disso.
+    assert cand.end_sec == pytest.approx(11.2 + END_SAFETY_PADDING_SEC)
     assert {w.word for w in cand.words} == {"W0", "W1", "W2"}  # A, B, C -- D ficou de fora
 
 
@@ -193,9 +198,10 @@ def test_select_clip_candidates_pause_snap_never_shrinks_the_end():
     pool = select_clip_candidates(transcript, client=_fake_client(clips))
 
     assert len(pool.candidates) == 1
-    # Extensão de palavra leva a 15.8 (fim de C); não deve encolher pra perto
-    # de A só porque a pausa entre A e B é enorme.
-    assert pool.candidates[0].end_sec == pytest.approx(15.8)
+    # Extensão de palavra leva a 15.8 (fim de C) + a margem de segurança de
+    # fim; não deve encolher pra perto de A só porque a pausa entre A e B é
+    # enorme.
+    assert pool.candidates[0].end_sec == pytest.approx(15.8 + END_SAFETY_PADDING_SEC)
 
 
 def test_select_clip_candidates_pause_snap_respects_preset_max_duration(monkeypatch):
@@ -225,7 +231,35 @@ def test_select_clip_candidates_pause_snap_respects_preset_max_duration(monkeypa
     pool = select_clip_candidates(transcript, client=_fake_client(clips))
 
     assert len(pool.candidates) == 1
-    assert pool.candidates[0].end_sec == pytest.approx(10.8)  # extensão de palavra, não o snap
+    # Extensão de palavra (10.8), não o snap -- + a margem de segurança de
+    # fim, que ainda cabe dentro do teto de 5s.
+    assert pool.candidates[0].end_sec == pytest.approx(10.8 + END_SAFETY_PADDING_SEC)
+
+
+def test_select_clip_candidates_end_padding_never_un_rejects_an_overlong_clip(monkeypatch):
+    """Bug real pego nesta mesma rodada: a margem de segurança de fim
+    estava sendo calculada como min(fim + margem, start + teto), o que
+    ENCOLHIA um candidato que já estourava o teto pra caber artificialmente
+    dentro dele, fazendo-o passar no filtro de duração em vez de ser
+    descartado. A margem só pode ADICIONAR alguns décimos de segundo --
+    nunca vira um mecanismo de aceitar um corte que já era grande demais."""
+    monkeypatch.setitem(
+        DURATION_PRESETS,
+        ClipDurationPreset.SHORT,
+        dataclasses.replace(DURATION_PRESETS[ClipDurationPreset.SHORT], max_sec=30.0),
+    )
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 55.0,  # 45s -- bem além do teto de 30s do SHORT
+            "title": "Corte longo demais pro SHORT", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    with pytest.raises(RuntimeError):
+        select_clip_candidates(
+            _make_transcript(duration=120.0), client=_fake_client(clips), duration_preset=ClipDurationPreset.SHORT,
+        )
 
 
 def test_select_clip_candidates_rejects_empty_transcript():

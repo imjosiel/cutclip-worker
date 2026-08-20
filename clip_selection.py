@@ -141,6 +141,10 @@ def _collect_words_in_range(transcript: TranscriptArtifact, start_sec: float, en
 PAUSE_SNAP_WINDOW_SEC = 5.0
 PAUSE_SNAP_MIN_GAP_SEC = 0.3
 
+# Margem de segurança depois do fim calculado do corte -- absorve imprecisão
+# do timestamp de palavra do Whisper (ver select_clip_candidates).
+END_SAFETY_PADDING_SEC = 0.3
+
 
 def _find_pause_snap_end(sorted_words: List[WordTimestamp], end_sec: float) -> float:
     window_end = end_sec + PAUSE_SNAP_WINDOW_SEC
@@ -415,6 +419,21 @@ def select_clip_candidates(
         if snapped_end > end_sec and (snapped_end - start_sec) <= preset.max_sec:
             end_sec = snapped_end
             words = _collect_words_in_range(transcript, start_sec, end_sec)
+
+        # Mesmo batendo exatamente no fim que o Whisper reporta pra última
+        # palavra, esse timestamp por si só pode ficar um pouco aquém da
+        # pronúncia real (imprecisão de alinhamento por palavra, não um erro
+        # de lógica aqui) -- visto na prática: um corte que já cobria a
+        # palavra "inteira" segundo o transcript ainda cortava a última
+        # sílaba no render. Uma margem fixa absorve essa imprecisão sem
+        # depender de achar uma pausa de verdade perto.
+        #
+        # O teto de duração só limita a MARGEM adicionada -- nunca pode
+        # encolher o end_sec pra baixo do que já era antes da margem, ou um
+        # candidato que já estourava o preset (e devia ser descartado no
+        # filtro logo abaixo) seria cortado até caber artificialmente.
+        padded_end = min(transcript.duration_sec, end_sec + END_SAFETY_PADDING_SEC)
+        end_sec = max(end_sec, min(padded_end, start_sec + preset.max_sec))
 
         duration_sec = end_sec - start_sec
 
