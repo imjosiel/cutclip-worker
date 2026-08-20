@@ -188,18 +188,18 @@ def _build_client(provider: str) -> Any:
         from anthropic import Anthropic
         return Anthropic(api_key=config.ANTHROPIC_API_KEY)
 
-    if provider == "openai_compatible":
+    if provider in ("openai_compatible", "ollama"):
         if not config.LLM_BASE_URL:
             raise RuntimeError(
-                "LLM_BASE_URL não configurada — obrigatória com "
-                "LLM_PROVIDER=openai_compatible (ex: https://api.groq.com/openai/v1 "
-                "pra Groq, http://localhost:11434/v1 pra um Ollama local)."
+                f"LLM_BASE_URL não configurada — obrigatória com LLM_PROVIDER={provider} "
+                "(ex: https://api.groq.com/openai/v1 pra Groq, http://localhost:11434/v1 "
+                "pra um Ollama local)."
             )
         from openai import OpenAI
         # Servidores locais (Ollama, LM Studio) não exigem uma key de verdade.
         return OpenAI(api_key=config.LLM_API_KEY or "not-needed", base_url=config.LLM_BASE_URL)
 
-    raise ValueError(f"LLM_PROVIDER desconhecido: {provider!r} (use 'anthropic' ou 'openai_compatible')")
+    raise ValueError(f"LLM_PROVIDER desconhecido: {provider!r} (use 'anthropic', 'openai_compatible' ou 'ollama')")
 
 
 def _call_anthropic(client: Any, prompt: str) -> List[Dict[str, Any]]:
@@ -237,10 +237,58 @@ def _call_openai_compatible(client: Any, prompt: str) -> List[Dict[str, Any]]:
     return arguments.get("clips", [])
 
 
+_JSON_MODE_INSTRUCTIONS = (
+    "\n\nResponda APENAS com um objeto JSON, sem markdown, sem texto antes ou "
+    "depois, no formato exato:\n"
+    '{"clips": [{"start_sec": <número>, "end_sec": <número>, "title": '
+    '"<string>", "reason": "<string>", "hook_strength": <0-1>, '
+    '"payoff_clarity": <0-1>, "context_independence": <0-1>, '
+    '"substance_density": <0-1>}, ...]}'
+)
+
+
+def _extract_json_object(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.split("```", 2)[1]
+        text = text[len("json"):].strip() if text.startswith("json") else text.strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        return text
+    return text[start:end + 1]
+
+
+def _call_ollama_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
+    """Ollama força tool_choice de forma pouco confiável com Qwen2.5 em
+    prompts grandes: o modelo gera uma resposta de verdade (visível em
+    usage.completion_tokens), mas o parser de tool-call do Ollama a descarta
+    em silêncio — tool_calls e content voltam vazios. Em vez de depender
+    desse parser, pedimos JSON puro no prompt e lemos direto do content."""
+    response = client.chat.completions.create(
+        model=config.LLM_MODEL,
+        messages=[{"role": "user", "content": prompt + _JSON_MODE_INSTRUCTIONS}],
+    )
+
+    content = response.choices[0].message.content or ""
+    if not content.strip():
+        raise RuntimeError("O modelo de seleção de cortes não retornou nenhuma proposta.")
+
+    try:
+        arguments = json.loads(_extract_json_object(content))
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"O modelo retornou JSON inválido: {e} — início da resposta: {content[:200]!r}"
+        ) from e
+
+    return arguments.get("clips", [])
+
+
 def _call_llm(transcript: TranscriptArtifact, client: Any, provider: str) -> List[Dict[str, Any]]:
     prompt = _build_user_prompt(transcript)
     if provider == "anthropic":
         return _call_anthropic(client, prompt)
+    if provider == "ollama":
+        return _call_ollama_json_mode(client, prompt)
     return _call_openai_compatible(client, prompt)
 
 

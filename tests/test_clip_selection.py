@@ -51,6 +51,13 @@ def _fake_openai_compatible_client(clips):
     return client
 
 
+def _fake_ollama_client(content):
+    message = SimpleNamespace(content=content)
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kwargs: response)))
+    return client
+
+
 def test_select_clip_candidates_builds_real_titles_from_llm_output():
     clips = [
         {
@@ -126,6 +133,55 @@ def test_select_clip_candidates_works_with_openai_compatible_provider():
     assert pool.candidates[0].title == "Corte via Groq/Ollama"
 
 
+def test_select_clip_candidates_works_with_ollama_provider():
+    """Ollama não recebe tool_choice forçado -- descarta a resposta em
+    silêncio com Qwen2.5 em prompts grandes (visto em produção: completion_tokens
+    > 0, mas tool_calls e content vazios). Lemos JSON puro do content."""
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 15.0,
+            "title": "Corte via Ollama",
+            "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    content = json.dumps({"clips": clips})
+    pool = select_clip_candidates(
+        _make_transcript(),
+        client=_fake_ollama_client(content),
+        provider="ollama",
+    )
+
+    assert len(pool.candidates) == 1
+    assert pool.candidates[0].title == "Corte via Ollama"
+
+
+def test_select_clip_candidates_ollama_strips_markdown_fences():
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 15.0,
+            "title": "Corte cercado por markdown",
+            "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    content = f"```json\n{json.dumps({'clips': clips})}\n```"
+    pool = select_clip_candidates(
+        _make_transcript(),
+        client=_fake_ollama_client(content),
+        provider="ollama",
+    )
+
+    assert len(pool.candidates) == 1
+
+
+def test_select_clip_candidates_raises_when_ollama_returns_empty_content():
+    with pytest.raises(RuntimeError):
+        select_clip_candidates(_make_transcript(), client=_fake_ollama_client(""), provider="ollama")
+
+
 def test_build_client_requires_anthropic_key(monkeypatch):
     monkeypatch.setattr(config, "ANTHROPIC_API_KEY", "")
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
@@ -136,6 +192,12 @@ def test_build_client_requires_base_url_for_openai_compatible(monkeypatch):
     monkeypatch.setattr(config, "LLM_BASE_URL", "")
     with pytest.raises(RuntimeError, match="LLM_BASE_URL"):
         _build_client("openai_compatible")
+
+
+def test_build_client_requires_base_url_for_ollama(monkeypatch):
+    monkeypatch.setattr(config, "LLM_BASE_URL", "")
+    with pytest.raises(RuntimeError, match="LLM_BASE_URL"):
+        _build_client("ollama")
 
 
 def test_build_client_rejects_unknown_provider():
