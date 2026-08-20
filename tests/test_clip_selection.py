@@ -90,6 +90,47 @@ def test_select_clip_candidates_builds_real_titles_from_llm_output():
         assert c.words, "cada candidato precisa ter palavras pra gerar legenda"
 
 
+def test_select_clip_candidates_extends_end_to_avoid_cutting_off_the_last_word():
+    """Bug real: o corte terminava exatamente no end_sec proposto pelo
+    modelo, mesmo quando isso caía no meio da última palavra incluída na
+    legenda (_collect_words_in_range só olha o INÍCIO da palavra) -- o
+    render cortava o áudio/vídeo no meio da pronúncia (ex: "origami" virava
+    "origa...")."""
+    clips = [
+        {
+            # Última palavra do fixture vai de 12.7s a 12.9s -- end_sec cai
+            # bem no meio dela.
+            "start_sec": 10.0, "end_sec": 12.8,
+            "title": "Corte", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    pool = select_clip_candidates(_make_transcript(), client=_fake_client(clips))
+
+    assert len(pool.candidates) == 1
+    assert pool.candidates[0].end_sec == pytest.approx(12.9)
+
+
+def test_select_clip_candidates_word_extension_never_exceeds_video_duration():
+    """A última palavra pode, por imprecisão de transcrição, terminar
+    depois do fim reportado do vídeo -- a extensão não pode pedir pro
+    ffmpeg cortar além do que existe."""
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 12.8,
+            "title": "Corte", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+    # Duração do vídeo (12.85s) menor que o fim real da última palavra (12.9s).
+    pool = select_clip_candidates(_make_transcript(duration=12.85), client=_fake_client(clips))
+
+    assert len(pool.candidates) == 1
+    assert pool.candidates[0].end_sec == pytest.approx(12.85)
+
+
 def test_select_clip_candidates_rejects_empty_transcript():
     empty = TranscriptArtifact(source_video_path="/x.mp4", duration_sec=10.0, language="pt", segments=[])
     with pytest.raises(ValueError):

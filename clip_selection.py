@@ -360,18 +360,27 @@ def select_clip_candidates(
     for i, raw in enumerate(raw_clips):
         start_sec = max(0.0, float(raw["start_sec"]))
         end_sec = min(transcript.duration_sec, float(raw["end_sec"]))
+
+        words = _collect_words_in_range(transcript, start_sec, end_sec)
+        if not words:
+            print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s): "
+                  "nenhuma palavra da transcrição cai nesse intervalo")
+            continue
+
+        # _collect_words_in_range só olha o INÍCIO da palavra contra end_sec
+        # -- uma palavra cujo início cai dentro do corte mas o fim passa do
+        # end_sec ainda é incluída na legenda, e o render (ffmpeg -t
+        # duration_sec) corta o áudio/vídeo exatamente em end_sec, no meio
+        # da pronúncia dela. Estende o fim do corte pra cobrir a última
+        # palavra inteira antes de checar os limites de duração.
+        last_word_end = max(w.end for w in words)
+        end_sec = min(transcript.duration_sec, max(end_sec, last_word_end))
         duration_sec = end_sec - start_sec
 
         if duration_sec < preset.min_sec or duration_sec > preset.max_sec:
             print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s, "
                   f"{duration_sec:.1f}s): fora de [{preset.min_sec:.0f}s, "
                   f"{preset.max_sec:.0f}s]")
-            continue
-
-        words = _collect_words_in_range(transcript, start_sec, end_sec)
-        if not words:
-            print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s): "
-                  "nenhuma palavra da transcrição cai nesse intervalo")
             continue
 
         hook = float(raw["hook_strength"])
