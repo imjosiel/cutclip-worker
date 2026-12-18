@@ -75,6 +75,11 @@ def candidate_pool_key(job_id: str) -> str:
     return f"{project_prefix(job_id)}/artifacts/candidate_pool.json"
 
 
+def analysis_key(job_id: str) -> str:
+    """Metadados pequenos que ligam o trabalho de análise ao de render."""
+    return f"{project_prefix(job_id)}/artifacts/analysis.json"
+
+
 def result_key(job_id: str) -> str:
     return f"{project_prefix(job_id)}/result.json"
 

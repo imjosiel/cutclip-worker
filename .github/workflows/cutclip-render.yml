@@ -1,0 +1,35 @@
+name: CutClip Render
+
+on:
+  repository_dispatch:
+    types: [cutclip-render]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'ID do projeto aprovado'
+        required: true
+        type: string
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      CUTCLIP_ENV: ${{ secrets.CUTCLIP_ENV }}
+      CUTCLIP_JOB_JSON: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload) || format('{{"job_id":"{0}"}}', inputs.job_id) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Provisionar variáveis do worker
+        run: printf '%s\n' "$CUTCLIP_ENV" > .env
+      - name: Instalar dependências de orquestração
+        run: python -m pip install --upgrade pip && pip install -r requirements-cloud.txt
+      - name: Instalar OpenCode CLI para títulos Hy4
+        run: npm install -g opencode-ai
+      - name: Renderizar no Kaggle e publicar resultado
+        run: python ci_runner.py render

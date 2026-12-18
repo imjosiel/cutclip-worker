@@ -15,6 +15,7 @@ from pipeline import run_analysis, run_post_approval_render
 from schemas import ClipDurationPreset, CreateJobPayload, JobStatusEnum
 from storage import (
     S3Store,
+    analysis_key,
     candidate_pool_key,
     create_api_zip,
     is_s3_uri,
@@ -72,14 +73,17 @@ def analyze_job(job: dict) -> dict:
                 candidate_pool_key(job_id), durable_pool
             )
 
-        # Nenhum Path, transcrição ou candidate pool entra no estado do flow.
-        return {
+        # Nenhum Path, transcrição ou candidate pool entra no estado do flow;
+        # o GitHub Actions de render relê estes metadados do B2.
+        analysis = {
             "job_id": job_id,
             "source_uri": source_uri,
             "candidate_pool_uri": candidate_pool_uri,
             "duration_preset": payload.duration_preset.value,
             "candidate_count": len(pool.candidates),
         }
+        store.upload_json(analysis_key(job_id), analysis)
+        return analysis
     except Exception as error:
         try_publish_failed(job_id, error)
         raise
