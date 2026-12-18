@@ -66,7 +66,7 @@ NVIDIA suporta CUDA 12.
 ## Workflow cloud (Render + B2 + Groq + Kaggle)
 
 O modo cloud é aditivo: `worker.py`, a fila Redis, os caminhos locais e o
-`Dockerfile` CUDA continuam sendo o modo legado. O entrypoint cloud é
+`Dockerfile.cuda` continuam sendo o modo legado. O entrypoint cloud é
 `workflow.py`, com o flow `cutclip-worker/process_video` e a função Python
 `process_video(ctx, job)`. Esse caminho força `RENDER_PROVIDER=kaggle` e
 `TRANSCRIBE_PROVIDER=groq`, desliga o fallback para Faster-Whisper no Render e
@@ -84,11 +84,11 @@ Preencha as variáveis do `.env.example` no serviço Render, principalmente:
 - Groq (`GROQ_API_KEY`) e Kaggle (`KAGGLE_USERNAME`, `KAGGLE_API_TOKEN`);
 - LLM da Stage 2 e, opcionalmente, autenticação do OpenCode para Hy4.
 
-No Render Dashboard, crie um **Workflow**, escolha **Docker**, aponte
-`Dockerfile Path` para `./Dockerfile.cloud` e use o Start Command
-`./start-cloud.sh` (obrigatório para Workflows Docker, mesmo havendo `CMD`). A
-imagem contém Python 3.12, FFmpeg/ffprobe com libass, fontes, Node 22 e OpenCode
-CLI. O arquivo CUDA antigo continua em `Dockerfile` para o worker local.
+No Render Dashboard, crie um **Workflow**, escolha **Docker** e use o Start
+Command `./start-cloud.sh` (obrigatório para Workflows Docker, mesmo havendo
+`CMD`). O `Dockerfile` da raiz contém Python 3.12, FFmpeg/ffprobe com libass,
+fontes, Node 22 e OpenCode CLI. O arquivo CUDA antigo continua em
+`Dockerfile.cuda` para o worker local.
 
 Para Hy4, o start script provisiona `auth.json` a partir de
 `OPENCODE_AUTH_JSON` ou de `/etc/secrets/opencode-auth.json`, sem logar o
