@@ -25,6 +25,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Instalar FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Provisionar variáveis do worker
         run: printf '%s\n' "$CUTCLIP_ENV" > .env
       - name: Instalar dependências de orquestração
