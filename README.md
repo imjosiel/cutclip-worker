@@ -63,6 +63,95 @@ que os pacotes `nvidia-*` foram instalados no mesmo venv (`pip list | grep
 nvidia` / `pip list | findstr nvidia` no Windows) e que a versão do driver
 NVIDIA suporta CUDA 12.
 
+## Workflow cloud (Render + B2 + Groq + Kaggle)
+
+O modo cloud é aditivo: `worker.py`, a fila Redis, os caminhos locais e o
+`Dockerfile` CUDA continuam sendo o modo legado. O entrypoint cloud é
+`workflow.py`, com o flow `cutclip-worker/process_video` e a função Python
+`process_video(ctx, job)`. Esse caminho força `RENDER_PROVIDER=kaggle` e
+`TRANSCRIBE_PROVIDER=groq`, desliga o fallback para Faster-Whisper no Render e
+não instala torch/CUDA/Ultralytics na imagem de orquestração. `TITLE_PROVIDER`
+continua configurável (`none` ou `hy4`).
+
+### Variáveis e deploy
+
+Preencha as variáveis do `.env.example` no serviço Render, principalmente:
+
+- Redis atual (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_TLS`), usado
+  somente para `SET job:{id}:status` e `PUBLISH` de progresso;
+- B2/S3 (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
+  `S3_SECRET_ACCESS_KEY` e `S3_FORCE_PATH_STYLE=true`);
+- Groq (`GROQ_API_KEY`) e Kaggle (`KAGGLE_USERNAME`, `KAGGLE_API_TOKEN`);
+- LLM da Stage 2 e, opcionalmente, autenticação do OpenCode para Hy4.
+
+No Render Dashboard, crie um **Workflow**, escolha **Docker**, aponte
+`Dockerfile Path` para `./Dockerfile.cloud` e use o Start Command
+`./start-cloud.sh` (obrigatório para Workflows Docker, mesmo havendo `CMD`). A
+imagem contém Python 3.12, FFmpeg/ffprobe com libass, fontes, Node 22 e OpenCode
+CLI. O arquivo CUDA antigo continua em `Dockerfile` para o worker local.
+
+Para Hy4, o start script provisiona `auth.json` a partir de
+`OPENCODE_AUTH_JSON` ou de `/etc/secrets/opencode-auth.json`, sem logar o
+segredo. Credenciais B2 ficam somente no orquestrador: o dataset/notebook do
+Kaggle recebe vídeo, pool e código, não as variáveis S3.
+
+### Integração com a API
+
+Ao chamar `POST /v1/flow-runs` para o slug `cutclip-worker/process_video`, o
+argumento `input` contém **um único dict** (não quatro argumentos posicionais):
+
+```json
+{
+  "input": [{
+    "job_id": "123e4567-e89b-42d3-a456-426614174000",
+    "video_url_or_path": "s3://BUCKET/projects/originais/video.mp4",
+    "style_config": {},
+    "duration_preset": "medium"
+  }]
+}
+```
+
+Para manter as chaves e o scratch seguros, o `job_id` cloud aceita de 1 a 128
+caracteres: letras, números, ponto, underscore e hífen (UUIDs são aceitos).
+
+Depois da análise, o worker publica `AWAITING_TITLES` e `drafts` no Redis e o
+flow suspende em `titles-approved`. A API aprova pelo endpoint
+`POST /v1/flow-runs/{flowRunId}/signals/titles-approved`:
+
+```json
+{
+  "payload": {
+    "job_id": "123e4567-e89b-42d3-a456-426614174000",
+    "titles": {"cand_01": "Título aprovado"}
+  }
+}
+```
+
+O resume pode acontecer em outra instância e com `/tmp` vazio. Por isso o
+estado do flow guarda apenas URIs B2 e metadados pequenos; fonte e
+`candidate_pool.json` são baixados novamente no render. Uma fonte local legada
+é copiada para B2 na análise antes de qualquer suspensão. O objeto B2 original
+nunca é apagado — a retenção deve ser configurada por lifecycle.
+
+### Objetos produzidos
+
+```text
+projects/{job_id}/artifacts/candidate_pool.json
+projects/{job_id}/output/01_clips_verticais/{filename}
+projects/{job_id}/output/02_xml_premiere_davinci/{filename}
+projects/{job_id}/output/03_legendas_ass/{filename}
+projects/{job_id}/cutclip-{job_id}.zip
+projects/{job_id}/result.json
+```
+
+O ZIP tem entradas `mp4/` e `xml/`, compatíveis com o consumo atual da API. O
+upload é recursivo e usa chaves determinísticas/idempotentes; `result.json` é
+sempre o último objeto enviado. Cada step usa scratch temporário próprio, com
+limpeza em sucesso ou falha. `COMPLETED` é publicado em um step separado do
+render, portanto retry de uma falha de publicação no Redis não rerenderiza.
+Falhas de análise/render publicam `FAILED` antes de propagar a exceção. Não há
+callback HTTP nem deleção do original B2 nesta rodada.
+
 ## Testes
 
 ```bash

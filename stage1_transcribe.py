@@ -90,9 +90,20 @@ def run_stage1_transcribe(video_path: Path, artifacts_dir: Path) -> TranscriptAr
         with open(transcript_json_path, "r", encoding="utf-8") as f:
             return TranscriptArtifact(**json.load(f))
 
-    print(f"[Stage 1] Transcrevendo áudio do vídeo: {video_path.name}...")
     duration_sec = _probe_duration_sec(video_path)
 
+    if config.TRANSCRIBE_PROVIDER == "groq":
+        try:
+            from stage1_transcribe_groq import run_stage1_transcribe_groq
+            return run_stage1_transcribe_groq(video_path, artifacts_dir, duration_sec)
+        except Exception as e:
+            if not config.TRANSCRIBE_LOCAL_FALLBACK:
+                raise
+            # No legado, se a nuvem falhar (cota, rede, arquivo), o
+            # faster-whisper local assume a transcrição inteira.
+            print(f"[Stage 1] Groq falhou ({e}); caindo para o faster-whisper local...")
+
+    print(f"[Stage 1] Transcrevendo áudio do vídeo: {video_path.name}...")
     model = _load_whisper_model()
     segments_raw, info = model.transcribe(str(video_path), word_timestamps=True)
 

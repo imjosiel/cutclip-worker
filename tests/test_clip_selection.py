@@ -436,6 +436,28 @@ def test_select_clip_candidates_works_with_openai_compatible_provider():
     assert pool.candidates[0].title == "Corte via Groq/Ollama"
 
 
+def test_select_clip_candidates_skips_incomplete_llm_candidates():
+    clips = [
+        {
+            "start_sec": 10.0, "end_sec": 15.0,
+            "reason": "candidato incompleto",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+        {
+            "start_sec": 60.0, "end_sec": 65.0,
+            "title": "Candidato válido", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.9,
+            "context_independence": 0.9, "substance_density": 0.9,
+        },
+    ]
+
+    pool = select_clip_candidates(_make_transcript(), client=_fake_client(clips))
+
+    assert len(pool.candidates) == 1
+    assert pool.candidates[0].title == "Candidato válido"
+
+
 def test_select_clip_candidates_works_with_ollama_provider():
     """Ollama não recebe tool_choice forçado -- descarta a resposta em
     silêncio com Qwen2.5 em prompts grandes (visto em produção: completion_tokens
@@ -634,3 +656,399 @@ def test_select_clip_candidates_filters_out_short_clips(monkeypatch):
 
     assert len(pool.candidates) == 1
     assert pool.candidates[0].title == "Corte com espaço pra desenvolver a ideia"
+
+
+def test_select_clip_candidates_discards_reference_only_titles():
+    """Caso real (sermao, qwen2.5:7b): titulo generico descartado."""
+    from clip_selection import _is_generic_reference_title
+
+    assert _is_generic_reference_title('Capítulo 16, versículo 7')
+    assert _is_generic_reference_title('Introdução')
+    assert _is_generic_reference_title('Parte 2')
+    assert _is_generic_reference_title('00:12:30')
+    assert not _is_generic_reference_title('O versículo que mudou minha vida')
+
+    clips = [
+        {
+            'start_sec': 10.0, 'end_sec': 15.0,
+            'title': 'Capítulo 16, versículo 7', 'reason': 'r',
+            'hook_strength': 0.9, 'payoff_clarity': 0.9,
+            'context_independence': 0.9, 'substance_density': 0.9,
+        },
+    ]
+    with pytest.raises(RuntimeError, match='Nenhum corte válido'):
+        select_clip_candidates(_make_transcript(), client=_fake_client(clips))
+
+
+def test_select_clip_candidates_penalizes_flat_scores():
+    """Notas identicas nos 4 criterios levam FLAT_SCORE_PENALTY."""
+
+    varied = [
+        {
+            'start_sec': 10.0, 'end_sec': 15.0,
+            'title': 'Titulo com gancho de verdade', 'reason': 'r',
+            'hook_strength': 0.9, 'payoff_clarity': 0.7,
+            'context_independence': 0.8, 'substance_density': 0.6,
+        },
+    ]
+    flat = [
+        {
+            'start_sec': 10.0, 'end_sec': 15.0,
+            'title': 'Titulo com gancho de verdade', 'reason': 'r',
+            'hook_strength': 0.8, 'payoff_clarity': 0.8,
+            'context_independence': 0.8, 'substance_density': 0.8,
+        },
+    ]
+    pool_varied = select_clip_candidates(_make_transcript(), client=_fake_client(varied))
+    pool_flat = select_clip_candidates(_make_transcript(), client=_fake_client(flat))
+
+    # Mesma duracao => mesmo dur_score. Pesos: hook .25 + payoff .25 +
+    # ctx .25 + substancia .15. Variado: .225+.175+.2+.09 = .69.
+    # Chapado: .8*.9 = .72. Diferenca: .69 - .72 + 0.2 = 0.17.
+    assert pool_flat.candidates[0].quality_score < pool_varied.candidates[0].quality_score
+    assert (pool_varied.candidates[0].quality_score - pool_flat.candidates[0].quality_score) == pytest.approx(0.17)
+
+
+
+class _FakeAPIError(Exception):
+    def __init__(self, message, status_code):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _raising_openai_client(err):
+    def _raise(**kwargs):
+        raise err
+
+    return SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_raise))
+    )
+
+
+def test_estimate_prompt_tokens_uses_chars_over_four(monkeypatch):
+    from clip_selection import estimate_prompt_tokens
+
+    monkeypatch.setenv("LLM_TOKEN_DIVISOR", "4")
+    assert estimate_prompt_tokens("x" * 4000) == 1000
+    assert estimate_prompt_tokens("") == 1
+
+
+def test_estimate_prompt_tokens_honors_divisor_override(monkeypatch):
+    from clip_selection import estimate_prompt_tokens
+
+    monkeypatch.setenv("LLM_TOKEN_DIVISOR", "2.5")
+    assert estimate_prompt_tokens("x" * 5000) == 2000
+
+
+def test_preflight_raises_before_calling_the_llm(monkeypatch):
+    import clip_selection
+    from clip_selection import ContextTooLongError, _call_llm
+
+    monkeypatch.setattr(
+        clip_selection, "_build_user_prompt", lambda *args: "x" * 200_000
+    )
+    monkeypatch.setattr(clip_selection.config, "LLM_MODEL", "modelo-minimo")
+    monkeypatch.setattr(clip_selection.config, "LLM_MAX_TOKENS", 8192)
+
+    def _boom(**kwargs):
+        raise AssertionError("LLM nao deveria ser chamado no pre-voo")
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_boom))
+    )
+    with pytest.raises(ContextTooLongError, match="excede o contexto"):
+        _call_llm(
+            _make_transcript(), client, "openai_compatible", ClipDurationPreset.MEDIUM
+        )
+
+
+def test_provider_context_error_is_translated_to_actionable_error():
+    from clip_selection import ContextTooLongError, _call_llm
+
+    err = _FakeAPIError(
+        "400 This model's maximum context length is 131072 tokens", 400
+    )
+    with pytest.raises(ContextTooLongError, match="divida o v\u00eddeo"):
+        _call_llm(
+            _make_transcript(),
+            _raising_openai_client(err),
+            "openai_compatible",
+            ClipDurationPreset.MEDIUM,
+        )
+
+
+def test_provider_non_context_error_passes_through_unchanged():
+    from clip_selection import _call_llm
+
+    err = _FakeAPIError("500 erro interno do provedor", 500)
+    with pytest.raises(_FakeAPIError, match="erro interno"):
+        _call_llm(
+            _make_transcript(),
+            _raising_openai_client(err),
+            "openai_compatible",
+            ClipDurationPreset.MEDIUM,
+        )
+
+
+def test_context_limit_override_via_env(monkeypatch):
+    import clip_selection
+
+    monkeypatch.setenv("LLM_CONTEXT_LIMIT", "999999")
+    assert clip_selection.context_limit_for_model("modelo-desconhecido") == 999999
+    monkeypatch.delenv("LLM_CONTEXT_LIMIT")
+    assert (
+        clip_selection.context_limit_for_model("openai/gpt-oss-120b") == 131072
+    )
+
+
+
+def test_provider_rate_limit_is_not_confused_with_context(monkeypatch):
+    from clip_selection import RateLimitError, _call_llm
+
+    monkeypatch.setenv("LLM_RETRY_ATTEMPTS", "0")
+    err = _FakeAPIError(
+        "413 Request too large for model `openai/gpt-oss-120b` "
+        "service tier `on_demand` on tokens per minute (TPM): Limit 8000, "
+        "Requested 24317",
+        413,
+    )
+    with pytest.raises(RateLimitError, match="limite de taxa"):
+        _call_llm(
+            _make_transcript(),
+            _raising_openai_client(err),
+            "openai_compatible",
+            ClipDurationPreset.MEDIUM,
+        )
+
+
+def test_rate_limit_retries_then_succeeds(monkeypatch):
+    import clip_selection
+    from clip_selection import _call_llm
+
+    monkeypatch.setenv("LLM_RETRY_DELAY_SEC", "0")
+    calls = {"n": 0}
+
+    def _flaky(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _FakeAPIError("429 rate limit, try again later", 429)
+        tool_call = SimpleNamespace(
+            function=SimpleNamespace(arguments='{"clips": []}')
+        )
+        message = SimpleNamespace(tool_calls=[tool_call])
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_flaky))
+    )
+    result = _call_llm(
+        _make_transcript(), client, "openai_compatible", ClipDurationPreset.MEDIUM
+    )
+    assert result == []
+    assert calls["n"] == 2
+
+
+def test_split_transcript_for_budget_fits_and_overlaps(monkeypatch):
+    from clip_selection import _split_transcript_for_budget
+
+    monkeypatch.setattr("clip_selection.config.LLM_MAX_TOKENS", 500)
+    long_text = "Frase longa para encher o orcamento de tokens. " * 8
+    specs = [(float(s * 5), float(s * 5 + 5), f"{long_text} Fim {s}.") for s in range(60)]
+    transcript = _transcript_with_sentences(specs, duration=300.0)
+    parts = _split_transcript_for_budget(transcript, 6000)
+
+    assert len(parts) > 1
+    total = sum(len(p.segments) for p in parts)
+    assert total >= len(transcript.segments)  # sobreposicao duplica borda
+    for part in parts:
+        assert part.segments[0].start < part.segments[-1].end
+    # timestamps continuam absolutos (iguais aos do original)
+    assert parts[0].segments[0].start == pytest.approx(transcript.segments[0].start)
+
+
+def test_long_prompt_is_chunked_and_merged(monkeypatch):
+    import clip_selection
+
+    monkeypatch.setenv("LLM_TPM_LIMIT", "6000")
+    monkeypatch.setenv("LLM_CHUNK_DELAY_SEC", "0")
+    monkeypatch.setattr(clip_selection.config, "LLM_MAX_TOKENS", 500)
+
+    long_text = "Frase longa para encher o orcamento de tokens. " * 8
+    specs = [(float(s * 5), float(s * 5 + 5), f"{long_text} Fim {s}.") for s in range(60)]
+    transcript = _transcript_with_sentences(specs, duration=300.0)
+    seen_chunks = []
+
+    def _one_clip_per_chunk(part, client, provider, preset):
+        seen_chunks.append(len(part.segments))
+        s0 = part.segments[0]
+        return [{
+            "start_sec": s0.start, "end_sec": s0.end,
+            "title": f"Corte da janela {len(seen_chunks)} com gancho",
+            "reason": "Fechamento claro.",
+            "hook_strength": 0.9, "payoff_clarity": 0.7,
+            "context_independence": 0.8, "substance_density": 0.6,
+        }]
+
+    monkeypatch.setattr(clip_selection, "_call_llm", _one_clip_per_chunk)
+    pool = clip_selection.select_clip_candidates(
+        transcript, client=object(), duration_preset=ClipDurationPreset.SHORT
+    )
+
+    assert len(seen_chunks) > 1
+    assert len(pool.candidates) == len(seen_chunks)
+
+
+
+def test_empty_tool_response_retries_once_then_succeeds():
+    from clip_selection import _call_openai_compatible
+
+    calls = {"n": 0}
+
+    def _flaky(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            tool_calls = []
+        else:
+            tool_calls = [
+                SimpleNamespace(
+                    function=SimpleNamespace(arguments='{"clips": []}')
+                )
+            ]
+        message = SimpleNamespace(tool_calls=tool_calls)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_flaky))
+    )
+    assert _call_openai_compatible(client, "prompt") == []
+    assert calls["n"] == 2
+
+
+def test_empty_tool_response_twice_falls_back_to_json_mode():
+    from clip_selection import _call_openai_compatible
+
+    calls = {"n": 0}
+
+    def _responder(**kwargs):
+        calls["n"] += 1
+        prompt = kwargs.get("messages", [{}])[0].get("content", "")
+        if "APENAS com um objeto JSON" in prompt:
+            content = '{"clips": []}'
+        else:
+            content = ""
+        message = SimpleNamespace(tool_calls=[], content=content)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_responder))
+    )
+    assert _call_openai_compatible(client, "prompt") == []
+    assert calls["n"] == 3  # 2x tool + 1x JSON-mode
+
+
+def test_empty_tool_and_json_response_raises():
+    from clip_selection import _call_openai_compatible
+
+    message = SimpleNamespace(tool_calls=[], content="")
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=lambda **kwargs: response)
+        )
+    )
+    with pytest.raises(RuntimeError, match="nenhuma proposta"):
+        _call_openai_compatible(client, "prompt")
+
+
+
+def test_malformed_tool_output_is_not_confused_with_context():
+    from clip_selection import ToolOutputError, _call_llm
+
+    err = _FakeAPIError(
+        "400 Failed to parse tool call arguments as JSON "
+        "(code tool_use_failed)",
+        400,
+    )
+    with pytest.raises(ToolOutputError, match="malformada"):
+        _call_llm(
+            _make_transcript(),
+            _raising_openai_client(err),
+            "openai_compatible",
+            ClipDurationPreset.MEDIUM,
+        )
+
+
+def test_malformed_tool_output_retries_without_sleep(monkeypatch):
+    import clip_selection
+    from clip_selection import _call_llm
+
+    monkeypatch.setenv("LLM_RETRY_DELAY_SEC", "9999")
+    calls = {"n": 0}
+
+    def _flaky(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _FakeAPIError("400 tool_use_failed", 400)
+        tool_call = SimpleNamespace(
+            function=SimpleNamespace(arguments='{"clips": []}')
+        )
+        message = SimpleNamespace(tool_calls=[tool_call])
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=_flaky))
+    )
+    assert (
+        _call_llm(
+            _make_transcript(), client, "openai_compatible", ClipDurationPreset.MEDIUM
+        )
+        == []
+    )
+    assert calls["n"] == 2
+
+
+
+def test_failed_window_is_skipped_but_all_failing_raises(monkeypatch, capsys):
+    import clip_selection
+
+    monkeypatch.setenv("LLM_TPM_LIMIT", "6000")
+    monkeypatch.setenv("LLM_CHUNK_DELAY_SEC", "0")
+    monkeypatch.setattr(clip_selection.config, "LLM_MAX_TOKENS", 500)
+
+    long_text = "Frase longa para encher o orcamento de tokens. " * 8
+    specs = [(float(s * 5), float(s * 5 + 5), f"{long_text} Fim {s}.") for s in range(60)]
+    transcript = _transcript_with_sentences(specs, duration=300.0)
+
+    from clip_selection import ToolOutputError
+
+    calls = {"n": 0}
+
+    def _flaky_window(part, client, provider, preset):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ToolOutputError("boom")
+        s0 = part.segments[0]
+        return [{
+            "start_sec": s0.start, "end_sec": s0.end,
+            "title": "Corte valido com gancho", "reason": "r",
+            "hook_strength": 0.9, "payoff_clarity": 0.7,
+            "context_independence": 0.8, "substance_density": 0.6,
+        }]
+
+    monkeypatch.setattr(clip_selection, "_call_llm", _flaky_window)
+    pool = clip_selection.select_clip_candidates(
+        transcript, client=object(), duration_preset=ClipDurationPreset.SHORT
+    )
+    assert calls["n"] > 1
+    assert len(pool.candidates) == calls["n"] - 1
+    assert "perdidas" in capsys.readouterr().out
+
+    calls["n"] = 0
+    monkeypatch.setattr(
+        clip_selection, "_call_llm",
+        lambda *args: (_ for _ in ()).throw(ToolOutputError("sempre")),
+    )
+    with pytest.raises(RuntimeError, match="Nenhum corte v\u00e1lido"):
+        clip_selection.select_clip_candidates(
+            transcript, client=object(), duration_preset=ClipDurationPreset.SHORT
+        )

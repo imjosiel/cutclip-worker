@@ -19,6 +19,7 @@ import numpy as np
 from scipy.signal import savgol_filter
 
 import config
+from clip_naming import build_clip_basename, unique_basename
 from artifact_schemas import (
     CameraKeyframe,
     CandidatePoolArtifact,
@@ -214,15 +215,27 @@ def run_stage3_track_and_reframe(
 
     camera = VirtualCamera()
 
+    used_names: set[str] = set()
+
     for cand in candidate_pool.candidates:
         cand_id = cand.candidate_id
+        score = max(0, min(100, round(cand.quality_score * 100)))
+        clip_name = unique_basename(build_clip_basename(score, cand.title), used_names)
         tracking_json_path = artifacts_dir / f"tracking_{cand_id}.json"
         edits_json_path = artifacts_dir / f"edit_{cand_id}.json"
 
         if tracking_json_path.exists() and edits_json_path.exists():
             print(f"[Stage 3] Artefatos {cand_id} encontrados em cache. Recarregando...")
             with open(edits_json_path, "r", encoding="utf-8") as f:
-                edits_list.append(EditCompositionArtifact(**json.load(f)))
+                edit_cached = EditCompositionArtifact(**json.load(f))
+            # O título pode ter sido editado pelo usuário DEPOIS que o cache
+            # foi gravado: sempre reaplica nome/título atuais antes de renderizar.
+            edit_cached.title = cand.title
+            edit_cached.output_mp4_filename = f"{clip_name}.mp4"
+            edit_cached.output_xml_filename = f"{clip_name}.xml"
+            with open(edits_json_path, "w", encoding="utf-8") as f:
+                f.write(edit_cached.model_dump_json(indent=2))
+            edits_list.append(edit_cached)
             continue
 
         print(f"[Stage 3] Processando visão computacional para {cand_id} ({cand.start_sec:.1f}s a {cand.end_sec:.1f}s)...")
@@ -265,11 +278,8 @@ def run_stage3_track_and_reframe(
 
         camera_keyframes = camera.compute_camera_keyframes(tracking_artifact, frame_width, frame_height)
 
-        # Sufixo de predefinição no nome final -- sem isso, rodar o mesmo
-        # vídeo com duas predefinições de duração diferentes sobrescreveria
-        # os arquivos renderizados de uma predefinição com os da outra.
-        preset_suffix = f"_{duration_preset.value}" if duration_preset else ""
-        clip_name = f"Corte_{cand_id}_{video_path.stem}{preset_suffix}"
+        # Nome definido pelo produto: "{nota} - {título} - Rev. Fabrício".
+        # O Stage 4 deriva todos os outros nomes (ASS, PNG, XML) deste aqui.
 
         edit_artifact = EditCompositionArtifact(
             candidate_id=cand_id,

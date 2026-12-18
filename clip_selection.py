@@ -12,6 +12,9 @@ conteúdo falado: a lógica não sabe nem precisa saber do que se trata.
 """
 import json
 import math
+import os
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -61,8 +64,48 @@ MAX_TEMPORAL_IOU = 0.40
 # aqui só barramos o que não atinge uma nota mínima de qualidade.
 # MAX_CANDIDATES é só uma proteção de sanidade (custo/tempo de render), não
 # uma meta comunicada ao modelo.
+# Versão do prompt de seleção — invalida o cache de clip_candidates quando o
+# prompt/regras mudam (ex: títulos chamativos v2). Caches antigos (sem _vN)
+# são ignorados, não apagados.
+PROMPT_VERSION = 2
 MIN_QUALITY_SCORE = 0.5
 MAX_CANDIDATES = 20
+# Desconto quando o modelo dá a mesma nota pros 4 critérios (julgamento fake).
+FLAT_SCORE_PENALTY = 0.2
+
+# Título que é só referência/rótulo não vira capa de corte: "Capítulo 16,
+# versículo 7", "Introdução", "Parte 2", "00:12:30", etc. O título tem que
+# vender o conteúdo do trecho, não catalogá-lo. Implementação: remove as
+# palavras de referência + dígitos/pontuação; se sobrar quase nada, era só
+# catálogo (ex: "capítulo 16, versículo 7" sobra "").
+_REFERENCE_WORDS_PATTERN = (
+    r"cap[íi]tulo|vers[íi]culo|epis[óo]dio|parte|se[çc][ãa]o|li[çc][ãa]o|aula|"
+    r"introdu[çc][ãa]o|abertura|encerramento|conclus[ãa]o|sauda[çc][ãa]o|"
+    r"avisos?|ora[çc][ãa]o|"
+    # Ordinais de livros ("Segunda Crônicas", "Primeiro Samuel").
+    r"primeir[oa]|segund[oa]|terceir[oa]|quart[oa]|quint[oa]|sext[oa]|"
+    r"s[ée]tim[oa]|oitav[oa]|non[oa]|d[ée]cim[oa]|"
+    # Livros/segmentos bíblicos soltos também são rótulo, não chamada.
+    r"g[êe]nesis|[êe]xodo|lev[íi]tico|n[úu]meros|deuteron[ôo]mio|"
+    r"josu[éa]|ju[íi]zes|rute|samuel|reis|cr[ôo]nicas|esdras|neem[íi]as|"
+    r"ester|j[óo]|salmos?|prov[éa]rbios|eclesiastes|cantares|isa[íi]as|"
+    r"jeremias|lamenta[çc][õo]es|ezequiel|daniel|os[éa]s|joel|am[óo]s|"
+    r"obadias|jonas|miqu[éa]s|naum|habacuque|sofonias|ageu|zacarias|"
+    r"malaquias|mateus|marcos|lucas|jo[ãa]o|atos|romanos|cor[íi]ntios|"
+    r"galatas|ef[éa]sios|filipenses|colossenses|tessalonicenses|tim[óo]teo|"
+    r"tito|filemom|hebreus|tiago|pedro|judas|apocalipse"
+)
+
+
+def _is_generic_reference_title(title: str) -> bool:
+    t = title.strip().lower()
+    if len(t) < 4:
+        return True
+    if re.fullmatch(r"[\d\s:.,\-–—]+", t):
+        return True
+    core = re.sub(_REFERENCE_WORDS_PATTERN, "", t)
+    core = re.sub(r"[\d\s,:\-.ºª]+", "", core)
+    return len(core) < 4
 
 _CLIP_PARAMETERS_SCHEMA = {
     "type": "object",
@@ -74,8 +117,8 @@ _CLIP_PARAMETERS_SCHEMA = {
                 "properties": {
                     "start_sec": {"type": "number", "description": "Início do corte, em segundos, igual a um timestamp da transcrição."},
                     "end_sec": {"type": "number", "description": "Fim do corte, em segundos, igual a um timestamp da transcrição."},
-                    "title": {"type": "string", "description": "Título curto e específico para ESSE trecho (até ~60 caracteres). Nunca um rótulo genérico."},
-                    "reason": {"type": "string", "description": "Por que esse trecho funciona sozinho como corte (1 frase)."},
+                    "title": {"type": "string", "description": "Título CHAMATIVO estilo capa de TikTok/Shorts pra ESSE trecho (até ~60 caracteres, em português): promete a revelação/benefício do corte e gera curiosidade. PROIBIDO rótulo genérico, referência solta (ex: 'Capítulo 16, versículo 7'), timestamp ou primeira frase copiada."},
+                    "reason": {"type": "string", "description": "Por que esse trecho funciona sozinho como corte (1 frase, em português)."},
                     "hook_strength": {"type": "number", "minimum": 0, "maximum": 1},
                     "payoff_clarity": {"type": "number", "minimum": 0, "maximum": 1},
                     "context_independence": {"type": "number", "minimum": 0, "maximum": 1},
@@ -273,7 +316,17 @@ def _build_user_prompt(transcript: TranscriptArtifact, duration_preset: ClipDura
         "desenvolver o argumento (contexto, desenvolvimento e conclusão), "
         "não só uma frase solta de poucos segundos. Não invente conteúdo "
         "fora da transcrição. start_sec e end_sec devem corresponder aos "
-        "timestamps fornecidos."
+        "timestamps fornecidos. Responda tudo em português. Cada title é uma "
+        "chamada chamativa que faria alguém parar o scroll: diga a revelação "
+        "ou o benefício do trecho, nunca um rótulo seco tipo 'Capítulo 16, "
+        "versículo 7', 'Segunda Crônicas 16,9', 'Introdução' ou a primeira "
+        "frase copiada. Escreva em Português correto, corrija erros de "
+        "gramática da fala informal, use no máximo 55 caracteres e SEMPRE "
+        "apenas a primeira letra maiúscula (nunca Title Case). Prefira frases "
+        "com gancho, pergunta ou promessa — não descrições literais do tema. "
+        "Dê notas "
+        "diferentes pra cada corte conforme o mérito real de cada um — nunca "
+        "a mesma nota pra todos."
     )
 
 
@@ -296,7 +349,11 @@ def _build_client(provider: str) -> Any:
             )
         from openai import OpenAI
         # Servidores locais (Ollama, LM Studio) não exigem uma key de verdade.
-        return OpenAI(api_key=config.LLM_API_KEY or "not-needed", base_url=config.LLM_BASE_URL)
+        return OpenAI(
+            api_key=config.LLM_API_KEY or "not-needed",
+            base_url=config.LLM_BASE_URL,
+            timeout=config.LLM_TIMEOUT_SEC,
+        )
 
     raise ValueError(f"LLM_PROVIDER desconhecido: {provider!r} (use 'anthropic', 'openai_compatible' ou 'ollama')")
 
@@ -304,7 +361,7 @@ def _build_client(provider: str) -> Any:
 def _call_anthropic(client: Any, prompt: str) -> List[Dict[str, Any]]:
     response = client.messages.create(
         model=config.LLM_MODEL,
-        max_tokens=4096,
+        max_tokens=config.LLM_MAX_TOKENS,
         tools=[_ANTHROPIC_TOOL],
         tool_choice={"type": "tool", "name": _TOOL_NAME},
         messages=[{"role": "user", "content": prompt}],
@@ -317,16 +374,32 @@ def _call_anthropic(client: Any, prompt: str) -> List[Dict[str, Any]]:
 
 
 def _call_openai_compatible(client: Any, prompt: str) -> List[Dict[str, Any]]:
-    response = client.chat.completions.create(
-        model=config.LLM_MODEL,
-        tools=[_OPENAI_TOOL],
-        tool_choice={"type": "function", "function": {"name": _TOOL_NAME}},
-        messages=[{"role": "user", "content": prompt}],
-    )
+    # Groq às vezes devolve geração vazia (failed_generation: '') — transitório,
+    # uma segunda chamada no mesmo prompt costuma responder. Só 1 retry: se o
+    # modelo sistematicamente ignora a tool, é pra falhar com mensagem clara.
+    tool_calls = None
+    for attempt in (1, 2):
+        response = client.chat.completions.create(
+            model=config.LLM_MODEL,
+            max_tokens=config.LLM_MAX_TOKENS,
+            temperature=config.LLM_TEMPERATURE,
+            tools=[_OPENAI_TOOL],
+            tool_choice={"type": "function", "function": {"name": _TOOL_NAME}},
+            messages=[{"role": "user", "content": prompt}],
+            extra_body=config.LLM_EXTRA_BODY,
+        )
 
-    tool_calls = response.choices[0].message.tool_calls
+        tool_calls = response.choices[0].message.tool_calls
+        if tool_calls:
+            break
+        print(f"[Stage 2] Resposta vazia do modelo (tentativa {attempt}/2), tentando de novo...")
+
     if not tool_calls:
-        raise RuntimeError("O modelo de seleção de cortes não retornou nenhuma proposta.")
+        # Último recurso antes de desistir: tem modelo que ignora tool_choice
+        # forçado mas responde JSON puro (ex: gpt-oss-20b na Groq). Mesma
+        # resposta esperada, só muda o envelope.
+        print("[Stage 2] Tool ignorada 2x — caindo pra JSON-mode...")
+        return _call_json_mode(client, prompt)
 
     try:
         arguments = json.loads(tool_calls[0].function.arguments)
@@ -357,15 +430,18 @@ def _extract_json_object(raw: str) -> str:
     return text[start:end + 1]
 
 
-def _call_ollama_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
-    """Ollama força tool_choice de forma pouco confiável com Qwen2.5 em
-    prompts grandes: o modelo gera uma resposta de verdade (visível em
-    usage.completion_tokens), mas o parser de tool-call do Ollama a descarta
-    em silêncio — tool_calls e content voltam vazios. Em vez de depender
-    desse parser, pedimos JSON puro no prompt e lemos direto do content."""
+def _call_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
+    """Pede JSON puro no prompt e lê direto do content, sem tool-calling.
+    Cobre dois casos: (1) Ollama, que força tool_choice de forma pouco
+    confiável com Qwen2.5 em prompts grandes (o parser descarta a resposta em
+    silêncio); (2) modelos que ignoram tool_choice forçado (ex: gpt-oss-20b na
+    Groq devolvendo geração vazia) — fallback automático do modo tool."""
     response = client.chat.completions.create(
         model=config.LLM_MODEL,
+        max_tokens=config.LLM_MAX_TOKENS,
+        temperature=config.LLM_TEMPERATURE,
         messages=[{"role": "user", "content": prompt + _JSON_MODE_INSTRUCTIONS}],
+        extra_body=config.LLM_EXTRA_BODY,
     )
 
     content = response.choices[0].message.content or ""
@@ -382,13 +458,241 @@ def _call_ollama_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
     return arguments.get("clips", [])
 
 
+# Limites de contexto de ENTRADA (tokens) por modelo. Casado por substring
+# no LLM_MODEL configurado — sem match, vale o default conservador.
+# Sobrescreva com LLM_CONTEXT_LIMIT se o provedor documentar outro valor.
+MODEL_CONTEXT_LIMITS = {
+    "gpt-oss-120b": 131072,
+    "gpt-oss-20b": 131072,
+    "llama-3.3-70b": 131072,
+    "llama3.1": 128000,
+    "llama-4": 131072,
+    "qwen3": 131072,
+    "qwen2.5": 32768,
+    "claude-sonnet": 200000,
+    "claude-opus": 200000,
+}
+DEFAULT_CONTEXT_LIMIT = 32768
+
+
+def _token_divisor() -> float:
+    # Groq conta ~2.1 chars/token no gpt-oss (formato Harmony); OpenAI/Anthropic
+    # ficam perto de 4. Ajuste via LLM_TOKEN_DIVISOR se o provedor divergir.
+    try:
+        return max(1.0, float(os.getenv("LLM_TOKEN_DIVISOR", "4")))
+    except ValueError:
+        return 4.0
+
+
+def estimate_prompt_tokens(text: str) -> int:
+    # Heurística chars/divisor. Na dúvida, subestimar o divisor (mais tokens)
+    # é o lado seguro pro pré-voo.
+    return max(1, int(len(text) / _token_divisor()))
+
+
+def context_limit_for_model(model: str) -> int:
+    override = (os.getenv("LLM_CONTEXT_LIMIT") or "").strip()
+    if override.isdigit():
+        return int(override)
+    name = (model or "").lower()
+    for key, limit in MODEL_CONTEXT_LIMITS.items():
+        if key in name:
+            return limit
+    return DEFAULT_CONTEXT_LIMIT
+
+
+class ContextTooLongError(RuntimeError):
+    """O prompt estourou o contexto do modelo. Atributos pra log/teste."""
+
+    def __init__(self, est_tokens: int, limit: int, model: str):
+        self.est_tokens = est_tokens
+        self.limit = limit
+        self.model = model
+        super().__init__(
+            f"Transcrição com ~{est_tokens} tokens de entrada excede o contexto "
+            f"de ~{limit} do modelo {model!r}. O que fazer: (1) divida o vídeo em "
+            f"partes menores e processe cada uma; (2) use um modelo com contexto "
+            f"maior; (3) reduzir LLM_MAX_TOKENS não adianta — o limite estourado "
+            f"é o de ENTRADA, não o da resposta."
+        )
+
+
+_RATE_LIMIT_PATTERN = re.compile(
+    r"rate[ _-]?limit|tokens per minute|\(tpm\)|429|try again (in|later)|"
+    r"please (reduce|retry)|upgrade.*tier|quota",
+    re.IGNORECASE,
+)
+
+_CONTEXT_ERROR_PATTERN = re.compile(
+    r"context|too +long|too +large|maximum context|input.{0,20}token|"
+    r"token.{0,20}limit|too many tokens",
+    re.IGNORECASE,
+)
+
+
+_RETRY_HINT_PATTERN = re.compile(r"try again in ([\dhms.\s]+)", re.IGNORECASE)
+
+
+class RateLimitError(RuntimeError):
+    """O provedor recusou por cota/TPM/TPD (não por contexto)."""
+
+    def __init__(self, detail: str):
+        hint = _RETRY_HINT_PATTERN.search(detail)
+        espera = f" (provedor sugere aguardar {hint.group(1).strip()})" if hint else ""
+        super().__init__(
+            f"Groq/provedor recusou por limite de taxa: {detail} "
+            f"O que fazer: (1) aguarde{espera} e re-rode o job (o worker "
+            f"tenta sozinho {1 + _retry_attempts()}x); (2) baixe LLM_MAX_TOKENS "
+            f"ou defina LLM_TPM_LIMIT menor pra fatiar o prompt; "
+            f"(3) suba de tier no provedor."
+        )
+
+
+_TOOL_OUTPUT_PATTERN = re.compile(
+    r"tool_use_failed|failed to parse|did not call a tool|"
+    r"failed_generation|no tool calls?|empty (response|generation|content)",
+    re.IGNORECASE,
+)
+
+
+class ToolOutputError(RuntimeError):
+    """O modelo respondeu mas a tool-call veio quebrada (JSON inválido,
+    truncada no meio, ou vazia com 400). Geralmente transitório."""
+
+    def __init__(self, detail: str):
+        super().__init__(
+            f"Tool-call malformada do modelo: {detail} "
+            f"O que fazer: o worker tenta sozinho 2x; se persistir, (1) diminua "
+            f"LLM_TPM_LIMIT pra janelas menores (menos clips por resposta = JSON "
+            f"mais curto, sem truncar), (2) troque LLM_MODEL."
+        )
+
+
+def _translate_provider_error(err: Exception, est_tokens: int, limit: int, model: str) -> Exception:
+    msg = str(err)
+    if _RATE_LIMIT_PATTERN.search(msg):
+        return RateLimitError(msg[:300])
+    if _TOOL_OUTPUT_PATTERN.search(msg):
+        return ToolOutputError(msg[:300])
+    status = getattr(err, "status_code", None) or getattr(getattr(err, "response", None), "status_code", None)
+    if status in (400, 413) and _CONTEXT_ERROR_PATTERN.search(msg):
+        return ContextTooLongError(est_tokens, limit, model)
+    return err
+
+
+def _retry_attempts() -> int:
+    try:
+        return max(0, int(os.getenv("LLM_RETRY_ATTEMPTS", "2")))
+    except ValueError:
+        return 2
+
+
+def _retry_delay_sec() -> float:
+    try:
+        return max(0.0, float(os.getenv("LLM_RETRY_DELAY_SEC", "60")))
+    except ValueError:
+        return 60.0
+
+
+def effective_request_budget() -> int:
+    """Teto de tokens de ENTRADA por request: o menor entre contexto do
+    modelo e TPM do plano (LLM_TPM_LIMIT, ex: 8000 no free da Groq)."""
+    limit = context_limit_for_model(config.LLM_MODEL)
+    try:
+        tpm = int((os.getenv("LLM_TPM_LIMIT") or "0").strip())
+    except ValueError:
+        tpm = 0
+    if tpm > 0:
+        limit = min(limit, tpm)
+    return limit
+
+
 def _call_llm(transcript: TranscriptArtifact, client: Any, provider: str, duration_preset: ClipDurationPreset) -> List[Dict[str, Any]]:
     prompt = _build_user_prompt(transcript, duration_preset)
-    if provider == "anthropic":
-        return _call_anthropic(client, prompt)
-    if provider == "ollama":
-        return _call_ollama_json_mode(client, prompt)
-    return _call_openai_compatible(client, prompt)
+    model = config.LLM_MODEL
+    est_tokens = estimate_prompt_tokens(prompt)
+    limit = context_limit_for_model(model)
+    print(f"[Stage 2] Prompt: {len(prompt)} chars (~{est_tokens} tokens) "
+          f"pro modelo {model} (contexto ~{limit}).")
+    if est_tokens + config.LLM_MAX_TOKENS + 1000 > limit:
+        raise ContextTooLongError(est_tokens, limit, model)
+
+    started = time.monotonic()
+    rate_attempts_left = 1 + _retry_attempts()
+    tool_attempts_left = 2
+    while True:
+        try:
+            if provider == "anthropic":
+                raw = _call_anthropic(client, prompt)
+            elif provider == "ollama":
+                raw = _call_json_mode(client, prompt)
+            else:
+                raw = _call_openai_compatible(client, prompt)
+            break
+        except Exception as err:
+            translated = _translate_provider_error(err, est_tokens, limit, model)
+            if isinstance(translated, RateLimitError) and rate_attempts_left > 1:
+                rate_attempts_left -= 1
+                delay = _retry_delay_sec()
+                print(f"[Stage 2] Rate limit ({rate_attempts_left} tentativas restantes): "
+                      f"aguardando {delay:.0f}s...")
+                time.sleep(delay)
+                continue
+            if isinstance(translated, ToolOutputError) and tool_attempts_left > 1:
+                tool_attempts_left -= 1
+                print("[Stage 2] Tool-call malformada, tentando de novo na hora...")
+                continue
+            raise translated from err
+    elapsed = time.monotonic() - started
+    print(f"[Stage 2] Resposta do LLM em {elapsed:.1f}s: {len(raw)} candidato(s) bruto(s).")
+    return raw
+
+
+def _split_transcript_for_budget(
+    transcript: TranscriptArtifact, budget_tokens: int
+) -> List[TranscriptArtifact]:
+    """Fatia a transcrição em janelas que cabem no orçamento, com sobreposição
+    de ~60s pra não perder corte na emenda. Timestamps continuam absolutos,
+    então o resto do pipeline (validação, dedup por IoU) não muda."""
+    prompt_overhead_tokens = 1200  # instruções fixas fora da transcrição
+    usable = budget_tokens - config.LLM_MAX_TOKENS - 1000 - prompt_overhead_tokens
+    if usable < 500:
+        est_full = sum(len(s.text) + 16 for s in transcript.segments) // 4
+        raise ContextTooLongError(est_full, budget_tokens, config.LLM_MODEL)
+
+    max_chars = int(usable * _token_divisor())
+    chunks: List[TranscriptArtifact] = []
+    current: List[Any] = []
+    current_chars = 0
+
+    def _flush() -> None:
+        if not current:
+            return
+        start = current[0].start
+        end = max(s.end for s in current)
+        chunks.append(TranscriptArtifact(
+            source_video_path=transcript.source_video_path,
+            duration_sec=round(end - start, 2),
+            language=transcript.language,
+            segments=list(current),
+        ))
+
+    for seg in transcript.segments:
+        seg_chars = len(seg.text) + 16
+        if current and current_chars + seg_chars > max_chars:
+            _flush()
+            # Sobreposição: recomeça 60s atrás pra corte na borda aparecer inteiro.
+            cutoff = seg.start - 60.0
+            current = [s for s in current if s.end >= cutoff] or []
+            current_chars = sum(len(s.text) + 16 for s in current)
+            if current_chars + seg_chars > max_chars:
+                # Um único segmento já estoura: vai sozinho mesmo assim.
+                _flush()
+                current, current_chars = [], 0
+        current.append(seg)
+        current_chars += seg_chars
+    _flush()
+    return chunks
 
 
 def select_clip_candidates(
@@ -403,12 +707,13 @@ def select_clip_candidates(
 
     preset = DURATION_PRESETS[duration_preset]
 
-    # Nome do cache carrega a predefinição -- do contrário, rodar o mesmo
-    # vídeo com uma predefinição de duração diferente recarregaria os
-    # cortes da rodada anterior em vez de pedir uma nova seleção ao modelo.
-    cache_path = artifacts_dir / f"clip_candidates_{duration_preset.value}.json" if artifacts_dir else None
+    # Nome do cache carrega predefinição + versão do prompt -- do contrário,
+    # rodar o mesmo vídeo com outra predefinição (ou depois de uma melhora no
+    # prompt) recarregaria os cortes da rodada anterior em vez de pedir uma
+    # nova seleção ao modelo. Incremente PROMPT_VERSION ao mudar o prompt.
+    cache_path = artifacts_dir / f"clip_candidates_{duration_preset.value}_v{PROMPT_VERSION}.json" if artifacts_dir else None
     if cache_path and cache_path.exists():
-        print(f"[Stage 2] Artefato clip_candidates_{duration_preset.value}.json encontrado em cache. Recarregando...")
+        print(f"[Stage 2] Artefato {cache_path.name} encontrado em cache. Recarregando...")
         with open(cache_path, "r", encoding="utf-8") as f:
             return CandidatePoolArtifact(**json.load(f))
 
@@ -418,8 +723,43 @@ def select_clip_candidates(
 
     print(f"[Stage 2] Enviando transcrição ({len(transcript.segments)} segmentos) para julgamento por IA "
           f"(provedor: {provider}, modelo: {config.LLM_MODEL}, predefinição: {duration_preset.value})...")
-    raw_clips = _call_llm(transcript, client, provider, duration_preset)
+    budget = effective_request_budget()
+    probe_tokens = estimate_prompt_tokens(_format_transcript_for_prompt(transcript)) + 1200
+    if probe_tokens + config.LLM_MAX_TOKENS + 1000 <= budget:
+        raw_clips = _call_llm(transcript, client, provider, duration_preset)
+    else:
+        # Vídeo longo e/ou plano com TPM baixo (ex: free da Groq): fatia em
+        # janelas com sobreposição e julga cada uma. A fusão/dedup abaixo
+        # já elimina duplicata na emenda (IoU), então o resto não muda.
+        parts = _split_transcript_for_budget(transcript, budget)
+        print(f"[Stage 2] Prompt grande (~{probe_tokens} tokens > orçamento {budget}): "
+              f"dividindo em {len(parts)} janelas com sobreposição.")
+        raw_clips = []
+        failed_windows: List[int] = []
+        try:
+            chunk_delay = max(0.0, float(os.getenv("LLM_CHUNK_DELAY_SEC", "0")))
+        except ValueError:
+            chunk_delay = 0.0
+        for n, part in enumerate(parts, 1):
+            if n > 1 and chunk_delay > 0:
+                print(f"[Stage 2] Pausa de {chunk_delay:.0f}s entre janelas (cota TPM)...")
+                time.sleep(chunk_delay)
+            print(f"[Stage 2] Janela {n}/{len(parts)} ({len(part.segments)} segmentos)...")
+            try:
+                raw_clips.extend(_call_llm(part, client, provider, duration_preset))
+            except (ToolOutputError, ContextTooLongError) as err:
+                # Uma janela podre não pode matar o vídeo inteiro: pula com log
+                # alto. Se TODAS falharem, o "nenhum corte válido" abaixo falha.
+                failed_windows.append(n)
+                print(f"[Stage 2]   janela {n} perdida ({type(err).__name__}): {err}")
+        if failed_windows:
+            print(f"[Stage 2]   aviso: {len(failed_windows)}/{len(parts)} janelas perdidas: {failed_windows}")
     print(f"[Stage 2] Modelo propôs {len(raw_clips)} candidato(s) bruto(s).")
+    suggested_low, _ = _suggested_clip_range(transcript.duration_sec, preset.ideal_sec)
+    if len(raw_clips) < suggested_low:
+        print(f"[Stage 2]   aviso: modelo devolveu menos que o esperado "
+              f"({len(raw_clips)} < {suggested_low}) — considere um modelo maior "
+              f"ou re-rodar o job")
 
     sorted_words = sorted(
         (w for seg in transcript.segments for w in seg.words),
@@ -428,8 +768,21 @@ def select_clip_candidates(
 
     candidates: List[ClipCandidate] = []
     for i, raw in enumerate(raw_clips):
-        start_sec = max(0.0, float(raw["start_sec"]))
-        end_sec = min(transcript.duration_sec, float(raw["end_sec"]))
+        required_fields = (
+            "start_sec", "end_sec", "title", "reason", "hook_strength",
+            "payoff_clarity", "context_independence", "substance_density",
+        )
+        missing_fields = [field for field in required_fields if field not in raw]
+        if missing_fields:
+            print(f"[Stage 2]   descartado #{i+1}: campos ausentes ({', '.join(missing_fields)})")
+            continue
+
+        try:
+            start_sec = max(0.0, float(raw["start_sec"]))
+            end_sec = min(transcript.duration_sec, float(raw["end_sec"]))
+        except (TypeError, ValueError):
+            print(f"[Stage 2]   descartado #{i+1}: timestamps inválidos")
+            continue
 
         words = _collect_words_in_range(transcript, start_sec, end_sec)
         if not words:
@@ -489,6 +842,12 @@ def select_clip_candidates(
                   f"{effective_max_sec:.0f}s]")
             continue
 
+        title_raw = str(raw["title"]).strip()
+        if _is_generic_reference_title(title_raw):
+            print(f"[Stage 2]   descartado #{i+1} ({start_sec:.1f}s-{end_sec:.1f}s): "
+                  f"título é só referência/rótulo ({title_raw!r}), não uma chamada")
+            continue
+
         hook = float(raw["hook_strength"])
         payoff = float(raw["payoff_clarity"])
         ctx = float(raw["context_independence"])
@@ -503,12 +862,20 @@ def select_clip_candidates(
             + dur_score * WEIGHTS["duration_score"]
         )
 
+        # Modelo pequeno com preguiça de julgar preenche a mesma nota nos 4
+        # critérios (ex: tudo 0.9) — visto na prática com qwen2.5:7b. Sem
+        # variância não há julgamento, então a nota perde peso.
+        if hook == payoff == ctx == substance:
+            quality_score -= FLAT_SCORE_PENALTY
+            print(f"[Stage 2]   aviso #{i+1}: notas idênticas ({hook}), "
+                  f"penalidade de {FLAT_SCORE_PENALTY} aplicada")
+
         candidates.append(ClipCandidate(
             candidate_id=f"cand_{i+1:02d}",
             start_sec=start_sec,
             end_sec=end_sec,
             duration_sec=round(duration_sec, 2),
-            title=str(raw["title"]).strip(),
+            title=title_raw,
             reason=str(raw["reason"]).strip(),
             hook_strength=hook,
             payoff_clarity=payoff,

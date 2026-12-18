@@ -4,7 +4,7 @@ from title_card import generate_title_card_png
 
 
 def test_title_card_text_is_a_transparent_cutout_not_solid_text(tmp_path):
-    """O PNG é composto sobre o vídeo com um overlay RGBA (ver render.py) --
+    """O PNG é composto sobre o vídeo com um overlay RGBA (ver ffmpeg_render.py) --
     a caixa precisa ficar opaca, mas as letras têm que ser um "buraco"
     transparente nela, deixando o vídeo aparecer através do texto. Alpha=255
     nas letras (texto preto sólido) já foi uma regressão real: visualmente

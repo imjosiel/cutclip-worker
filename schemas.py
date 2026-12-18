@@ -9,6 +9,7 @@ class JobStatusEnum(str, Enum):
     QUEUED = "QUEUED"
     TRANSCRIBING = "TRANSCRIBING"
     ANALYZING = "ANALYZING"
+    AWAITING_TITLES = "AWAITING_TITLES"
     TRACKING = "TRACKING"
     RENDERING = "RENDERING"
     COMPLETED = "COMPLETED"
@@ -48,9 +49,19 @@ class RenderedCut(BaseModel):
     xml_filename: str
 
 
+class DraftCut(BaseModel):
+    """Corte proposto na Stage 2, antes da renderização — a UI permite editar
+    o título enquanto o worker espera aprovação."""
+    candidate_id: str
+    title: str
+    duration_sec: float
+    score: int
+
+
 class JobStatusProgressPayload(BaseModel):
     job_id: str
     status: JobStatusEnum
     progress_percent: float = Field(default=0.0, ge=0.0, le=100.0)
     cuts: Optional[List[RenderedCut]] = None
+    drafts: Optional[List[DraftCut]] = None
     error_message: Optional[str] = None

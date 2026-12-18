@@ -6,7 +6,7 @@ from typing import Any, Dict, List
 from artifact_schemas import CandidatePoolArtifact, EditCompositionArtifact
 from captions import generate_karaoke_ass
 from export_nle_xml import export_fcpxml_sequence
-from render import render_vertical_clip
+from ffmpeg_render import render_vertical_clip
 from title_card import generate_title_card_png
 
 

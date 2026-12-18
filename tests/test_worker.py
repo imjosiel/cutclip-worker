@@ -1,10 +1,11 @@
 import json
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from schemas import CreateJobPayload
-from worker import main, process_job
+from worker import cleanup_uploaded_video, main, process_job
 
 
 def _payload():
@@ -30,6 +31,29 @@ def test_process_job_publishes_completed_with_cuts_on_success():
     assert data["progress_percent"] == 100.0
     assert data["cuts"][0]["title"] == "Corte 1"
     assert data["error_message"] is None
+
+
+def test_process_job_removes_uploaded_original_after_success(tmp_path):
+    original = tmp_path / "uploads" / "video.mkv"
+    original.parent.mkdir()
+    original.write_bytes(b"video")
+    payload = CreateJobPayload(job_id="test-job-upload", video_url_or_path=str(original))
+    mock_redis = MagicMock()
+
+    with patch("worker.config.UPLOAD_DIR", original.parent), patch("worker.run_pipeline", return_value=[]):
+        process_job(mock_redis, payload)
+
+    assert not original.exists()
+
+
+def test_cleanup_does_not_remove_external_original(tmp_path):
+    original = tmp_path / "video.mkv"
+    original.write_bytes(b"video")
+
+    with patch("worker.config.UPLOAD_DIR", tmp_path / "uploads"):
+        cleanup_uploaded_video(str(original))
+
+    assert original.exists()
 
 
 def test_process_job_publishes_failed_when_pipeline_raises():

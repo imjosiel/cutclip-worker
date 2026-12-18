@@ -18,6 +18,7 @@ def test_job_status_enum_includes_analyzing():
         JobStatusEnum.QUEUED,
         JobStatusEnum.TRANSCRIBING,
         JobStatusEnum.ANALYZING,
+        JobStatusEnum.AWAITING_TITLES,
         JobStatusEnum.TRACKING,
         JobStatusEnum.RENDERING,
         JobStatusEnum.COMPLETED,

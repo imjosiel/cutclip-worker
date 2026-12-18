@@ -10,6 +10,7 @@ faster-whisper>=1.0.0
 nvidia-cublas-cu12
 nvidia-cudnn-cu12==9.*
 opencv-python-headless>=4.8.0
+numpy>=1.26.0
 scipy>=1.11.0
 pillow>=10.0.0
 redis>=5.0.0
@@ -17,3 +18,11 @@ pydantic>=2.6.0
 anthropic>=0.40.0
 openai>=1.50.0
 python-dotenv>=1.0.0
+# Orquestração cloud (imports pesados acima continuam restritos ao legado).
+# O SDK exige Python 3.11+; o marcador preserva a imagem CUDA Ubuntu 22.04
+# (Python 3.10) do modo legado. requirements-cloud.txt usa Python 3.12.
+render>=1.16.0; python_version >= "3.11"
+boto3>=1.35.0
+kaggle>=1.6.17
+# Só pra `pytest` local/CI — testes mockam Redis/Whisper/YOLO/Anthropic.
+pytest>=8.0.0
