@@ -1,23 +1,37 @@
-# Container GPU do CutClip Worker (Whisper + YOLOv8 + FFmpeg NVENC)
-FROM nvidia/cuda:12.2.0-runtime-ubuntu22.04
+# Orquestração Render Workflow (sem CUDA): transcrição na Groq e render no Kaggle.
+FROM node:22-bookworm-slim AS node22
 
-RUN apt-get update && apt-get install -y \
-    python3-pip \
-    python3-dev \
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    OUTPUT_DIR=/tmp/cutclip-output \
+    MODEL_CACHE_DIR=/tmp/cutclip-models \
+    RENDER_PROVIDER=kaggle \
+    TRANSCRIBE_PROVIDER=groq \
+    TRANSCRIBE_LOCAL_FALLBACK=false
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
     ffmpeg \
-    fonts-dejavu \
-    libgl1-mesa-glx \
-    libglib2.0-0 \
+    libass9 \
+    fonts-dejavu-core \
+    fonts-liberation \
+    libatomic1 \
+    libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /app
+# Node 22 + OpenCode CLI 1.x (compatível com auth.json e com o comando Hy4 atual).
+COPY --from=node22 /usr/local/ /usr/local/
+RUN node --version \
+    && npm install -g opencode-ai \
+    && npm cache clean --force
 
-COPY requirements.txt .
-RUN pip3 install --no-cache-dir -r requirements.txt
+WORKDIR /app
+COPY requirements-cloud.txt ./
+RUN python -m pip install --no-cache-dir -r requirements-cloud.txt
 
 COPY . .
+RUN chmod +x /app/start-cloud.sh
 
-ENV OUTPUT_DIR=/data/output
-ENV MODEL_CACHE_DIR=/data/models
-
-CMD ["python3", "worker.py"]
+CMD ["./start-cloud.sh"]

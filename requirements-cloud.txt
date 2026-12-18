@@ -1,0 +1,10 @@
+# Orquestração Render Workflow: Stage 3/4 roda no Kaggle e Stage 1 na Groq.
+# Não incluir torch/CUDA/faster-whisper/ultralytics nesta imagem.
+render>=1.16.0
+boto3>=1.35.0
+kaggle>=1.6.17
+redis>=5.0.0
+pydantic>=2.6.0
+anthropic>=0.40.0
+openai>=1.50.0
+python-dotenv>=1.0.0

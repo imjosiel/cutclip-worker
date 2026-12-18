@@ -9,6 +9,7 @@ class JobStatusEnum(str, Enum):
     QUEUED = "QUEUED"
     TRANSCRIBING = "TRANSCRIBING"
     ANALYZING = "ANALYZING"
+    AWAITING_TITLES = "AWAITING_TITLES"
     TRACKING = "TRACKING"
     RENDERING = "RENDERING"
     COMPLETED = "COMPLETED"
@@ -22,11 +23,22 @@ class StyleConfig(BaseModel):
     vertical_position: int = 1620
 
 
+class ClipDurationPreset(str, Enum):
+    """Predefinições de duração-alvo do corte, no estilo OpusClip -- o
+    usuário escolhe uma faixa no formulário, não segundos exatos. Os valores
+    reais de cada uma (mínimo/ideal/máximo/sigma) vivem em
+    clip_selection.DURATION_PRESETS."""
+    SHORT = "short"  # <30s
+    MEDIUM = "medium"  # 30-60s
+    LONG = "long"  # 60-90s
+    EXTENDED = "extended"  # 90s+
+
+
 class CreateJobPayload(BaseModel):
     job_id: str
     video_url_or_path: str
-    target_cut_count: int = Field(default=10, ge=1, le=50)
     style_config: StyleConfig = Field(default_factory=StyleConfig)
+    duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM
 
 
 class RenderedCut(BaseModel):
@@ -37,9 +49,19 @@ class RenderedCut(BaseModel):
     xml_filename: str
 
 
+class DraftCut(BaseModel):
+    """Corte proposto na Stage 2, antes da renderização — a UI permite editar
+    o título enquanto o worker espera aprovação."""
+    candidate_id: str
+    title: str
+    duration_sec: float
+    score: int
+
+
 class JobStatusProgressPayload(BaseModel):
     job_id: str
     status: JobStatusEnum
     progress_percent: float = Field(default=0.0, ge=0.0, le=100.0)
     cuts: Optional[List[RenderedCut]] = None
+    drafts: Optional[List[DraftCut]] = None
     error_message: Optional[str] = None

@@ -6,7 +6,7 @@ from typing import Any, Dict, List
 from artifact_schemas import CandidatePoolArtifact, EditCompositionArtifact
 from captions import generate_karaoke_ass
 from export_nle_xml import export_fcpxml_sequence
-from render import render_vertical_clip
+from ffmpeg_render import render_vertical_clip
 from title_card import generate_title_card_png
 
 
@@ -31,7 +31,11 @@ def run_stage4_render_edits(
         if not cand:
             continue
 
-        clip_name = f"Corte_{edit.candidate_id}_{video_path.stem}"
+        # Deriva do nome de arquivo já resolvido no Stage 3 (que já carrega o
+        # sufixo de predefinição de duração) em vez de recalcular aqui --
+        # duas fontes pro mesmo nome era exatamente o tipo de coisa que
+        # colidia silenciosamente entre predefinições diferentes.
+        clip_name = Path(edit.output_mp4_filename).stem
         print(f"[Stage 4] Renderizando {clip_name} ({cand.duration_sec:.1f}s)...")
 
         ass_path = captions_dir / f"{clip_name}.ass"

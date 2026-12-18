@@ -63,6 +63,73 @@ que os pacotes `nvidia-*` foram instalados no mesmo venv (`pip list | grep
 nvidia` / `pip list | findstr nvidia` no Windows) e que a versão do driver
 NVIDIA suporta CUDA 12.
 
+## Execução cloud (GitHub Actions + B2 + Groq + Kaggle)
+
+O modo cloud é aditivo: `worker.py`, a fila Redis e os caminhos locais
+continuam sendo o modo legado. A API NestJS dispara dois eventos
+`repository_dispatch` neste repositório:
+
+- `cutclip-analyze` → `.github/workflows/cutclip-analyze.yml` → `ci_runner.py analyze`;
+- `cutclip-render` → `.github/workflows/cutclip-render.yml` → `ci_runner.py render`.
+
+Como são dois jobs separados, nenhum runner fica consumindo minutos enquanto o
+usuário revisa os títulos. As funções reutilizáveis em `workflow.py` permanecem
+disponíveis para o Render Workflows se ele for reativado depois.
+
+### Variáveis e deploy
+
+Configure um único segredo de repositório `CUTCLIP_ENV` com o conteúdo sanitizado
+do `.env` (sem caminhos do Windows). As variáveis principais são:
+
+- Redis (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`, `REDIS_TLS`), usado para
+  status e para as títulos aprovados;
+- B2/S3 (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
+  `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE=true`);
+- Groq (`GROQ_API_KEY`), OpenRouter (`LLM_API_KEY`/`LLM_MODEL`) e Kaggle
+  (`KAGGLE_USERNAME`, `KAGGLE_API_TOKEN`);
+- `TITLE_PROVIDER=hy4` com `OPENCODE_AUTH_JSON`, ou `none` para manter os
+  títulos originais.
+
+O `Dockerfile.cuda` e o `start-worker.bat` continuam apenas para o modo legado.
+
+### Integração com a API
+
+A análise recebe um único objeto:
+
+```json
+{
+  "job_id": "123e4567-e89b-42d3-a456-426614174000",
+  "video_url_or_path": "s3://BUCKET/uploads/user/uuid/video.mp4",
+  "style_config": {},
+  "duration_preset": "medium"
+}
+```
+
+Para manter chaves seguras, `job_id` aceita de 1 a 128 caracteres: letras,
+números, ponto, underscore e hífen.
+
+Depois da análise, o worker publica `AWAITING_TITLES` e `drafts` no Redis. A API
+grava as edições em `job:{job_id}:title_overrides` e dispara `cutclip-render`
+com `{"job_id": "..."}`. O job de render relê as títulos aprovadas e só então
+renderiza no Kaggle.
+
+### Objetos produzidos
+
+```text
+projects/{job_id}/artifacts/analysis.json
+projects/{job_id}/artifacts/candidate_pool.json
+projects/{job_id}/output/01_clips_verticais/{filename}
+projects/{job_id}/output/02_xml_premiere_davinci/{filename}
+projects/{job_id}/output/03_legendas_ass/{filename}
+projects/{job_id}/cutclip-{job_id}.zip
+projects/{job_id}/result.json
+```
+
+O ZIP tem entradas `mp4/` e `xml/`, compatíveis com a API. As chaves são
+determinísticas/idempotentes e `result.json` é o último objeto enviado. Cada
+execução usa scratch temporário e publica `FAILED` no Redis em caso de erro. O
+objeto de origem no B2 nunca é apagado automaticamente — use lifecycle.
+
 ## Testes
 
 ```bash
