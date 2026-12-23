@@ -136,6 +136,29 @@ def test_s3_source_is_downloaded_into_workspace(tmp_path):
     ]
 
 
+class SlowDownError(Exception):
+    """Imita botocore.exceptions.ClientError com SlowDown/503."""
+
+    response = {
+        "Error": {"Code": "SlowDown", "Message": "Your account has made too many requests"},
+        "ResponseMetadata": {"HTTPStatusCode": 503},
+    }
+
+
+class ThrottlingS3Client(FakeS3Client):
+    def __init__(self, fail_times: int, error: Exception | None = None):
+        super().__init__()
+        self.fail_times = fail_times
+        self.error = error or SlowDownError()
+
+    def download_file(self, Bucket, Key, Filename, **kwargs):
+        self.calls.append(("download_file", Bucket, Key))
+        if self.fail_times > 0:
+            self.fail_times -= 1
+            raise self.error
+        Path(Filename).write_bytes(self.objects[(Bucket, Key)])
+
+
 def test_boto3_client_uses_b2_environment_and_path_style(monkeypatch):
     captured = {}
 
@@ -150,6 +173,7 @@ def test_boto3_client_uses_b2_environment_and_path_style(monkeypatch):
     monkeypatch.setenv("S3_ACCESS_KEY_ID", "fake-key")
     monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "fake-secret")
     monkeypatch.setenv("S3_FORCE_PATH_STYLE", "true")
+    monkeypatch.setenv("S3_MAX_CONCURRENCY", "2")
 
     store = S3Store(bucket="bucket")
     assert isinstance(store.client, FakeS3Client)
@@ -159,6 +183,40 @@ def test_boto3_client_uses_b2_environment_and_path_style(monkeypatch):
     assert captured["aws_access_key_id"] == "fake-key"
     assert captured["aws_secret_access_key"] == "fake-secret"
     assert captured["config"].s3["addressing_style"] == "path"
+    assert captured["config"].retries["max_attempts"] >= 6
+    assert store._transfer_kwargs()["Config"].max_concurrency == 2
+
+
+def test_s3_download_retries_slowdown_with_backoff(tmp_path, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("storage.time.sleep", sleeps.append)
+    monkeypatch.setenv("S3_DOWNLOAD_ATTEMPTS", "4")
+    client = ThrottlingS3Client(fail_times=2)
+    client.objects[("source-bucket", "inputs/video.mp4")] = b"remote-video"
+    store = S3Store(bucket="outputs", client=client)
+
+    downloaded = store.download_to_workspace(
+        "s3://source-bucket/inputs/video.mp4", tmp_path / "work"
+    )
+
+    assert downloaded.read_bytes() == b"remote-video"
+    assert client.calls == [("download_file", "source-bucket", "inputs/video.mp4")] * 3
+    assert len(sleeps) == 2 and all(s >= 2.0 for s in sleeps)
+    assert sleeps[1] > sleeps[0]
+
+
+def test_s3_download_does_not_retry_unrelated_errors(tmp_path, monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("storage.time.sleep", sleeps.append)
+    client = ThrottlingS3Client(fail_times=1, error=ValueError("arquivo corrompido"))
+    client.objects[("source-bucket", "inputs/video.mp4")] = b"remote-video"
+    store = S3Store(bucket="outputs", client=client)
+
+    with pytest.raises(ValueError, match="arquivo corrompido"):
+        store.download_to_workspace("s3://source-bucket/inputs/video.mp4", tmp_path / "work")
+
+    assert len(client.calls) == 1
+    assert sleeps == []
 
 
 def test_json_upload_and_download_use_the_same_deterministic_key():

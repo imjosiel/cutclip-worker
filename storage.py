@@ -7,14 +7,16 @@ objeto, e o manifest é sempre enviado depois dos demais artefatos pelo chamador
 import json
 import mimetypes
 import os
+import random
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
 OUTPUT_DIRECTORIES = (
@@ -24,6 +26,25 @@ OUTPUT_DIRECTORIES = (
 )
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
+# O B2 limita requisições por conta/IP (SlowDown/503), especialmente em
+# downloads multipart de vídeos grandes logo após uploads em lote. O cliente
+# boto3 sozinho faz só alguns retries curtos; aqui adicionamos backoff com
+# jitter e limitamos o paralelismo do s3transfer.
+_THROTTLE_CODES = frozenset({
+    "SlowDown", "503", "RequestLimitExceeded", "Throttling", "ThrottlingException",
+})
+_BACKOFF_BASE_SEC = 2.0
+_BACKOFF_MAX_SEC = 30.0
+
+
+def _is_throttle_error(error: Exception) -> bool:
+    response = getattr(error, "response", None)
+    if not isinstance(response, dict):
+        return False
+    details = response.get("Error") or {}
+    code = str(details.get("Code", ""))
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+    return code in _THROTTLE_CODES or status in (429, 503)
 
 
 @dataclass(frozen=True)
@@ -121,6 +142,7 @@ class S3Store:
     def __init__(self, bucket: str | None = None, client: Any | None = None):
         self.bucket = bucket if bucket is not None else os.getenv("S3_BUCKET", "")
         self._client = client
+        self._owns_client = False
 
     @property
     def client(self) -> Any:
@@ -135,9 +157,42 @@ class S3Store:
                 region_name=os.getenv("S3_REGION") or None,
                 aws_access_key_id=os.getenv("S3_ACCESS_KEY_ID") or None,
                 aws_secret_access_key=os.getenv("S3_SECRET_ACCESS_KEY") or None,
-                config=Config(s3={"addressing_style": "path" if force_path else "auto"}),
+                config=Config(
+                    s3={"addressing_style": "path" if force_path else "auto"},
+                    retries={"max_attempts": 8, "mode": "standard"},
+                ),
             )
+            self._owns_client = True
         return self._client
+
+    def _transfer_kwargs(self) -> dict[str, Any]:
+        """Limita o paralelismo do s3transfer quando usamos o cliente boto3 real."""
+        if not self._owns_client:
+            return {}
+        try:
+            from boto3.s3.transfer import TransferConfig
+        except ImportError:
+            return {}
+        concurrency = max(1, int(os.getenv("S3_MAX_CONCURRENCY", "2") or "2"))
+        return {"Config": TransferConfig(max_concurrency=concurrency, num_download_attempts=3)}
+
+    def _with_throttle_retry(self, label: str, operation: Callable[[], None]) -> None:
+        try:
+            attempts = max(1, int(os.getenv("S3_DOWNLOAD_ATTEMPTS", "6") or "6"))
+        except ValueError:
+            attempts = 6
+        for attempt in range(1, attempts + 1):
+            try:
+                operation()
+                return
+            except Exception as error:
+                if not _is_throttle_error(error) or attempt == attempts:
+                    raise
+                delay = min(_BACKOFF_MAX_SEC, _BACKOFF_BASE_SEC * (2 ** (attempt - 1)))
+                delay += random.uniform(0, 1)
+                print(f"[S3] SlowDown/503 ao {label} (tentativa {attempt}/{attempts}): "
+                      f"aguardando {delay:.1f}s...")
+                time.sleep(delay)
 
     def _own_uri(self, key: str) -> S3Uri:
         if not self.bucket:
@@ -154,7 +209,11 @@ class S3Store:
         destination = workspace / f"source{_safe_suffix(source)}"
         if is_s3_uri(source):
             uri = parse_s3_uri(source)
-            self.client.download_file(uri.bucket, uri.key, str(destination))
+            kwargs = self._transfer_kwargs()
+            self._with_throttle_retry(
+                f"baixar {uri.key}",
+                lambda: self.client.download_file(uri.bucket, uri.key, str(destination), **kwargs),
+            )
         else:
             local = Path(source)
             if not local.is_file():
@@ -172,7 +231,10 @@ class S3Store:
         content_type = content_type or mimetypes.guess_type(local_path.name)[0]
         extra = {"ContentType": content_type} if content_type else None
         kwargs = {"ExtraArgs": extra} if extra else {}
-        self.client.upload_file(str(local_path), uri.bucket, uri.key, **kwargs)
+        self._with_throttle_retry(
+            f"enviar {uri.key}",
+            lambda: self.client.upload_file(str(local_path), uri.bucket, uri.key, **kwargs),
+        )
         return uri.uri
 
     def upload_json(self, key: str, data: Any) -> str:
