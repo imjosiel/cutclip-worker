@@ -74,7 +74,7 @@ def render_vertical_clip(
         f"[v_titled]subtitles='{_escape_ffmpeg_path(ass_path)}'[v_final]"
     )
 
-    cmd = [
+    base_cmd = [
         "ffmpeg", "-y",
         "-ss", str(start_sec),
         "-t", str(duration_sec),
@@ -83,18 +83,28 @@ def render_vertical_clip(
         "-filter_complex", filter_graph,
         "-map", "[v_final]",
         "-map", "0:a",
-        "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "6M",
-        "-c:a", "aac", "-b:a", "192k",
-        str(output_path),
     ]
+    audio_args = ["-c:a", "aac", "-b:a", "192k"]
+    nvenc_cmd = base_cmd + [
+        "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "6M",
+    ] + audio_args + [str(output_path)]
+    cpu_cmd = base_cmd + [
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-b:v", "6M",
+    ] + audio_args + [str(output_path)]
 
     try:
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(nvenc_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         print(f"[+] Renderizado com NVENC: {output_path.name}")
-    except Exception:
-        cmd[cmd.index("h264_nvenc")] = "libx264"
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"[+] Renderizado com libx264 (fallback CPU): {output_path.name}")
+    except subprocess.CalledProcessError as first_error:
+        detail = (first_error.stderr or b"").decode("utf-8", errors="replace").strip()[-1000:]
+        if detail:
+            print(f"[+] NVENC indisponível, tentando CPU: {detail.splitlines()[-1]}")
+        try:
+            subprocess.run(cpu_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            print(f"[+] Renderizado com libx264 (fallback CPU): {output_path.name}")
+        except subprocess.CalledProcessError as cpu_error:
+            cpu_detail = (cpu_error.stderr or b"").decode("utf-8", errors="replace").strip()[-1500:]
+            raise RuntimeError(f"FFmpeg falhou no NVENC e no fallback CPU:\n{cpu_detail}") from cpu_error
 
     if sendcmd_file and sendcmd_file.exists():
         sendcmd_file.unlink()
