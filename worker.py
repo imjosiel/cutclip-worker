@@ -103,6 +103,7 @@ def process_job(r: redis.Redis, job_payload: CreateJobPayload) -> None:
             cb,
             duration_preset=job_payload.duration_preset,
             approval_wait=_wait_for_titles,
+            editorial_focus=job_payload.editorial_focus,
         )
     except Exception as e:
         print(f"[!] Job #{job_id} falhou: {e}")

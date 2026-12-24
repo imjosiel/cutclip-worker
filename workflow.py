@@ -67,6 +67,7 @@ def analyze_job(job: dict) -> dict:
                 artifacts_dir=workspace / "artifacts",
                 progress_callback=progress_callback(job_id),
                 duration_preset=payload.duration_preset,
+                editorial_focus=payload.editorial_focus,
             )
             durable_pool = pool.model_copy(update={"source_video_path": source_uri})
             candidate_pool_uri = store.upload_json(

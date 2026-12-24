@@ -39,6 +39,9 @@ class CreateJobPayload(BaseModel):
     video_url_or_path: str
     style_config: StyleConfig = Field(default_factory=StyleConfig)
     duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM
+    # None = usa EDITORIAL_FOCUS do ambiente; "" = seleção neutra;
+    # qualquer outro texto = foco editorial deste job.
+    editorial_focus: Optional[str] = None
 
 
 class RenderedCut(BaseModel):

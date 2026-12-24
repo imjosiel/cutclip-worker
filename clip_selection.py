@@ -10,6 +10,7 @@ título de verdade escrito para aquele trecho específico, não um recorte cru
 de string. Isso funciona igual para sermão, live de jogo ou qualquer outro
 conteúdo falado: a lógica não sabe nem precisa saber do que se trata.
 """
+import hashlib
 import json
 import math
 import os
@@ -67,7 +68,7 @@ MAX_TEMPORAL_IOU = 0.40
 # Versão do prompt de seleção — invalida o cache de clip_candidates quando o
 # prompt/regras mudam (ex: títulos chamativos v2). Caches antigos (sem _vN)
 # são ignorados, não apagados.
-PROMPT_VERSION = 2
+PROMPT_VERSION = 4
 MIN_QUALITY_SCORE = 0.5
 MAX_CANDIDATES = 20
 # Desconto quando o modelo dá a mesma nota pros 4 critérios (julgamento fake).
@@ -286,13 +287,24 @@ def _suggested_clip_range(duration_sec: float, ideal_clip_sec: float = _SUGGESTE
     return low, high
 
 
-def _build_user_prompt(transcript: TranscriptArtifact, duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM) -> str:
+def _build_user_prompt(
+    transcript: TranscriptArtifact,
+    duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM,
+    editorial_focus: Optional[str] = None,
+) -> str:
     preset = DURATION_PRESETS[duration_preset]
     transcript_text = _format_transcript_for_prompt(transcript)
     min_sec = int(preset.min_sec)
     ideal_sec = int(preset.ideal_sec)
     max_sec = int(preset.max_sec)
     low, high = _suggested_clip_range(transcript.duration_sec, preset.ideal_sec)
+    focus = config.effective_editorial_focus(editorial_focus)
+    focus_block = (
+        f"FOCO EDITORIAL DESTE PROJETO: {focus}. Quando o "
+        "vídeo tiver esse tema, priorize trechos que aprofundem esse tema — "
+        "com gancho e conclusão. Não force o tema se a transcrição não o "
+        "sustentar: nesse caso escolha os melhores trechos mesmo assim. "
+    ) if focus else ""
     return (
         f"Transcrição com timestamps em segundos, de um vídeo de "
         f"{transcript.duration_sec:.0f}s ({transcript.language}):\n\n"
@@ -324,6 +336,7 @@ def _build_user_prompt(transcript: TranscriptArtifact, duration_preset: ClipDura
         "gramática da fala informal, use no máximo 55 caracteres e SEMPRE "
         "apenas a primeira letra maiúscula (nunca Title Case). Prefira frases "
         "com gancho, pergunta ou promessa — não descrições literais do tema. "
+        f"{focus_block}"
         "Dê notas "
         "diferentes pra cada corte conforme o mérito real de cada um — nunca "
         "a mesma nota pra todos."
@@ -607,8 +620,14 @@ def effective_request_budget() -> int:
     return limit
 
 
-def _call_llm(transcript: TranscriptArtifact, client: Any, provider: str, duration_preset: ClipDurationPreset) -> List[Dict[str, Any]]:
-    prompt = _build_user_prompt(transcript, duration_preset)
+def _call_llm(
+    transcript: TranscriptArtifact,
+    client: Any,
+    provider: str,
+    duration_preset: ClipDurationPreset,
+    editorial_focus: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    prompt = _build_user_prompt(transcript, duration_preset, editorial_focus)
     model = config.LLM_MODEL
     est_tokens = estimate_prompt_tokens(prompt)
     limit = context_limit_for_model(model)
@@ -701,17 +720,23 @@ def select_clip_candidates(
     client: Optional[Any] = None,
     provider: Optional[str] = None,
     duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM,
+    editorial_focus: Optional[str] = None,
 ) -> CandidatePoolArtifact:
     if not transcript.segments:
         raise ValueError("Transcrição vazia — não é possível selecionar cortes sem fala reconhecida.")
 
     preset = DURATION_PRESETS[duration_preset]
+    focus = config.effective_editorial_focus(editorial_focus)
 
-    # Nome do cache carrega predefinição + versão do prompt -- do contrário,
-    # rodar o mesmo vídeo com outra predefinição (ou depois de uma melhora no
-    # prompt) recarregaria os cortes da rodada anterior em vez de pedir uma
-    # nova seleção ao modelo. Incremente PROMPT_VERSION ao mudar o prompt.
-    cache_path = artifacts_dir / f"clip_candidates_{duration_preset.value}_v{PROMPT_VERSION}.json" if artifacts_dir else None
+    # Nome do cache carrega predefinição + versão do prompt + foco editorial --
+    # do contrário, rodar o mesmo vídeo com outra predefinição ou outro foco
+    # recarregaria os cortes da rodada anterior em vez de pedir uma nova
+    # seleção ao modelo. Incremente PROMPT_VERSION ao mudar o prompt.
+    focus_tag = hashlib.sha1(focus.encode("utf-8")).hexdigest()[:8]
+    cache_path = (
+        artifacts_dir / f"clip_candidates_{duration_preset.value}_v{PROMPT_VERSION}_{focus_tag}.json"
+        if artifacts_dir else None
+    )
     if cache_path and cache_path.exists():
         print(f"[Stage 2] Artefato {cache_path.name} encontrado em cache. Recarregando...")
         with open(cache_path, "r", encoding="utf-8") as f:
@@ -726,7 +751,7 @@ def select_clip_candidates(
     budget = effective_request_budget()
     probe_tokens = estimate_prompt_tokens(_format_transcript_for_prompt(transcript)) + 1200
     if probe_tokens + config.LLM_MAX_TOKENS + 1000 <= budget:
-        raw_clips = _call_llm(transcript, client, provider, duration_preset)
+        raw_clips = _call_llm(transcript, client, provider, duration_preset, editorial_focus)
     else:
         # Vídeo longo e/ou plano com TPM baixo (ex: free da Groq): fatia em
         # janelas com sobreposição e julga cada uma. A fusão/dedup abaixo
@@ -746,7 +771,7 @@ def select_clip_candidates(
                 time.sleep(chunk_delay)
             print(f"[Stage 2] Janela {n}/{len(parts)} ({len(part.segments)} segmentos)...")
             try:
-                raw_clips.extend(_call_llm(part, client, provider, duration_preset))
+                raw_clips.extend(_call_llm(part, client, provider, duration_preset, editorial_focus))
             except (ToolOutputError, ContextTooLongError) as err:
                 # Uma janela podre não pode matar o vídeo inteiro: pula com log
                 # alto. Se TODAS falharem, o "nenhum corte válido" abaixo falha.

@@ -75,6 +75,20 @@ RENDER_PROVIDER = os.getenv("RENDER_PROVIDER", "local").lower()
 # OpenCode CLI antes da aprovação; "none" = mantém os títulos do LLM da Stage 2.
 TITLE_PROVIDER = os.getenv("TITLE_PROVIDER", "none").lower()
 
+# Foco editorial padrão dos cortes/títulos. Cada job pode sobrescrever pelo
+# campo `editorial_focus` do payload; string vazia desliga o foco (seleção neutra).
+EDITORIAL_FOCUS = os.getenv(
+    "EDITORIAL_FOCUS", "projeto de vida, ofertas e propósito do coração"
+).strip()
+EDITORIAL_FOCUS_MAX_LEN = 1000
+
+
+def effective_editorial_focus(override: str | None = None) -> str:
+    """Foco efetivo do job: None usa o default do ambiente; '' desliga."""
+    if override is None:
+        return EDITORIAL_FOCUS[:EDITORIAL_FOCUS_MAX_LEN]
+    return override.strip()[:EDITORIAL_FOCUS_MAX_LEN]
+
 # --- Kaggle (dataset privado + notebook com GPU para Stage 3/4) ---
 KAGGLE_API_TOKEN = os.getenv("KAGGLE_API_TOKEN", "")
 KAGGLE_USERNAME = os.getenv("KAGGLE_USERNAME", "")

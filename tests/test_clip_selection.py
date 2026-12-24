@@ -541,6 +541,25 @@ def test_build_user_prompt_tells_the_model_the_target_duration():
     assert f"{int(medium.ideal_sec)} segundos" in prompt
 
 
+def test_build_user_prompt_carries_the_editorial_focus():
+    prompt = _build_user_prompt(_make_transcript())
+    assert config.EDITORIAL_FOCUS in prompt
+    assert "priorize trechos que aprofundem esse tema" in prompt
+    assert "oferta, projeto de vida" not in prompt  # não é mais fixo em código
+
+
+def test_build_user_prompt_accepts_custom_or_empty_editorial_focus():
+    custom = "ciência, experimentos e descobertas surpreendentes"
+    prompt = _build_user_prompt(_make_transcript(), editorial_focus=custom)
+    assert custom in prompt
+    assert "FOCO EDITORIAL DESTE PROJETO" in prompt
+    assert config.EDITORIAL_FOCUS not in prompt
+
+    neutral = _build_user_prompt(_make_transcript(), editorial_focus="")
+    assert "FOCO EDITORIAL DESTE PROJETO" not in neutral
+    assert config.EDITORIAL_FOCUS not in neutral
+
+
 def test_build_user_prompt_uses_the_chosen_duration_preset():
     """A predefinição escolhida pelo usuário no formulário tem que mudar de
     verdade a instrução mandada pro modelo, não só o pós-filtro."""
@@ -629,6 +648,30 @@ def test_select_clip_candidates_caches_separately_per_preset(tmp_path):
 
     assert medium_pool.candidates[0].title == "Corte medium"
     assert short_pool.candidates[0].title == "Corte short"
+
+
+def test_select_clip_candidates_caches_separately_per_editorial_focus(tmp_path):
+    """Mesmo vídeo, focos editoriais diferentes não podem compartilhar cache."""
+    transcript = _make_transcript(duration=120.0)
+    clips_a = [{
+        "start_sec": 10.0, "end_sec": 55.0, "title": "Foco A", "reason": "r",
+        "hook_strength": 0.9, "payoff_clarity": 0.9,
+        "context_independence": 0.9, "substance_density": 0.9,
+    }]
+    clips_b = [{**clips_a[0], "title": "Foco B"}]
+
+    pool_a = select_clip_candidates(
+        transcript, artifacts_dir=tmp_path, client=_fake_client(clips_a),
+        editorial_focus="tema A",
+    )
+    pool_b = select_clip_candidates(
+        transcript, artifacts_dir=tmp_path, client=_fake_client(clips_b),
+        editorial_focus="tema B",
+    )
+
+    assert pool_a.candidates[0].title == "Foco A"
+    assert pool_b.candidates[0].title == "Foco B"
+    assert len(list(tmp_path.glob("clip_candidates_*.json"))) == 2
 
 
 def test_select_clip_candidates_filters_out_short_clips(monkeypatch):
@@ -878,7 +921,7 @@ def test_long_prompt_is_chunked_and_merged(monkeypatch):
     transcript = _transcript_with_sentences(specs, duration=300.0)
     seen_chunks = []
 
-    def _one_clip_per_chunk(part, client, provider, preset):
+    def _one_clip_per_chunk(part, client, provider, preset, editorial_focus=None):
         seen_chunks.append(len(part.segments))
         s0 = part.segments[0]
         return [{
@@ -1023,7 +1066,7 @@ def test_failed_window_is_skipped_but_all_failing_raises(monkeypatch, capsys):
 
     calls = {"n": 0}
 
-    def _flaky_window(part, client, provider, preset):
+    def _flaky_window(part, client, provider, preset, editorial_focus=None):
         calls["n"] += 1
         if calls["n"] == 1:
             raise ToolOutputError("boom")

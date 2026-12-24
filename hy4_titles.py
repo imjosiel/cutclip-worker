@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Optional
 
 import config
 
@@ -20,16 +21,24 @@ CLI = os.getenv("OPENCODE_CLI", "opencode")
 MODEL = os.getenv("HY4_MODEL", "opencode/hy4-flash-free")
 TIMEOUT_SEC = float(os.getenv("HY4_TIMEOUT_SEC", "600"))
 
-SYSTEM_HINT = (
-    "Você é um editor de Shorts/TikTok cristãos. Reescreva os títulos dos cortes.\n"
-    "Regras: até 55 caracteres, português CORRETO (com acentos e nomes próprios "
-    "com maiúscula: Deus, Davi), só a primeira letra maiúscula da frase, sem "
-    "referência bíblica solta, sem copiar a primeira frase. Cada título deve "
-    "prometer uma revelação ou criar uma pergunta que o vídeo responde. Nada "
-    "de descrição neutra. Seja específico e ousado, sem exageros.\n"
-    "Responda APENAS com um objeto JSON: "
-    '{"titulos": {"cand_01": "titulo melhorado", ...}} — sem markdown, sem texto extra.'
-)
+
+def _system_hint(focus: str) -> str:
+    editorial = (
+        f"Foco editorial: {focus}. Quando o trecho permitir, "
+        "amarre o título a esse tema com uma revelação ou pergunta; não force se "
+        "o trecho for de outro assunto.\n"
+    ) if focus else ""
+    return (
+        "Você é um editor de Shorts/TikTok. Reescreva os títulos dos cortes.\n"
+        f"{editorial}"
+        "Regras: até 55 caracteres, português CORRETO (com acentos e nomes próprios "
+        "com maiúscula: Deus, Davi), só a primeira letra maiúscula da frase, sem "
+        "referência bíblica solta, sem copiar a primeira frase. Cada título deve "
+        "prometer uma revelação ou criar uma pergunta que o vídeo responde. Nada "
+        "de descrição neutra. Seja específico e ousado, sem exageros.\n"
+        "Responda APENAS com um objeto JSON: "
+        '{"titulos": {"cand_01": "titulo melhorado", ...}} — sem markdown, sem texto extra.'
+    )
 
 
 def _extract_text(stdout: str) -> str:
@@ -60,7 +69,7 @@ def _parse_json(raw: str) -> dict:
     return json.loads(text[start:end + 1])
 
 
-def improve_titles(candidates) -> dict[str, str]:
+def improve_titles(candidates, editorial_focus: Optional[str] = None) -> dict[str, str]:
     if not candidates:
         return {}
 
@@ -71,7 +80,8 @@ def improve_titles(candidates) -> dict[str, str]:
             f"{c.duration_sec:.0f}s | título atual: {c.title!r} | "
             f"motivo: {c.reason!r}"
         )
-    prompt = SYSTEM_HINT + "\n\nCortes:\n" + "\n".join(linhas)
+    focus = config.effective_editorial_focus(editorial_focus)
+    prompt = _system_hint(focus) + "\n\nCortes:\n" + "\n".join(linhas)
 
     result = subprocess.run(
         [CLI, "run", "--model", MODEL, "--format", "json", "--pure", "--", prompt],

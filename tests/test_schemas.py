@@ -12,6 +12,21 @@ def test_create_job_payload_accepts_duration_preset():
     assert payload.duration_preset == ClipDurationPreset.EXTENDED
 
 
+def test_create_job_payload_accepts_editorial_focus_including_empty_string():
+    payload = CreateJobPayload(job_id="abc", video_url_or_path="/videos/x.mp4")
+    assert payload.editorial_focus is None
+
+    custom = CreateJobPayload(
+        job_id="abc", video_url_or_path="/videos/x.mp4", editorial_focus="história e ciência"
+    )
+    assert custom.editorial_focus == "história e ciência"
+
+    neutral = CreateJobPayload(
+        job_id="abc", video_url_or_path="/videos/x.mp4", editorial_focus=""
+    )
+    assert neutral.editorial_focus == ""
+
+
 def test_job_status_enum_includes_analyzing():
     assert JobStatusEnum.ANALYZING.value == "ANALYZING"
     assert list(JobStatusEnum) == [

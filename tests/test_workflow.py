@@ -218,6 +218,7 @@ def test_analyze_persists_only_b2_uris_and_removes_scratch(tmp_path, monkeypatch
     result = workflow.analyze_job(_job())
 
     assert observed["providers"] == ("kaggle", "groq", False)
+    assert observed["editorial_focus"] is None
     assert store.uploaded_files == []
     assert store.uploaded_json[0][0] == candidate_pool_key("job-1")
     durable_pool = store.uploaded_json[0][1]
@@ -243,6 +244,26 @@ def test_analyze_uploads_legacy_local_source_for_post_signal_replay(tmp_path, mo
     assert result["source_uri"] == (
         "s3://output-bucket/projects/job-1/artifacts/source.mp4"
     )
+
+
+def test_analyze_forwards_job_editorial_focus(tmp_path, monkeypatch):
+    store = AnalyzeStore()
+    monkeypatch.setattr(workflow, "S3Store", lambda: store)
+    monkeypatch.setattr(workflow, "progress_callback", lambda job_id: lambda *args: None)
+    observed = {}
+
+    def fake_analysis(**kwargs):
+        observed["editorial_focus"] = kwargs.get("editorial_focus")
+        return _pool()
+
+    monkeypatch.setattr(workflow, "run_analysis", fake_analysis)
+    monkeypatch.setenv("CLOUD_SCRATCH_DIR", str(tmp_path / "scratch"))
+
+    workflow.analyze_job({**_job(), "editorial_focus": "projeto de vida"})
+    assert observed["editorial_focus"] == "projeto de vida"
+
+    workflow.analyze_job({**_job(), "editorial_focus": ""})
+    assert observed["editorial_focus"] == ""
 
 
 class RenderStore:

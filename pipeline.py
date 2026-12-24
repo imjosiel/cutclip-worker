@@ -35,6 +35,7 @@ def run_analysis(
     artifacts_dir: Path,
     progress_callback: ProgressCallback,
     duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM,
+    editorial_focus: str | None = None,
 ) -> CandidatePoolArtifact:
     """Executa Stage 1 + Stage 2 + reescrita Hy4, sem aguardar aprovação."""
     vpath = Path(video_path)
@@ -57,7 +58,8 @@ def run_analysis(
 
     progress_callback(JobStatusEnum.ANALYZING, 35.0)
     candidate_pool = select_clip_candidates(
-        transcript, preset_artifacts_dir, duration_preset=duration_preset
+        transcript, preset_artifacts_dir, duration_preset=duration_preset,
+        editorial_focus=editorial_focus,
     )
 
     # Reescrita dos títulos com o Hy4 (opcional, antes da aprovação).
@@ -65,7 +67,7 @@ def run_analysis(
         from hy4_titles import improve_titles
 
         try:
-            improved = improve_titles(candidate_pool.candidates)
+            improved = improve_titles(candidate_pool.candidates, editorial_focus)
             for candidate in candidate_pool.candidates:
                 edited = improved.get(candidate.candidate_id)
                 if edited:
@@ -139,6 +141,7 @@ def run_pipeline(
     progress_callback: ProgressCallback,
     duration_preset: ClipDurationPreset = ClipDurationPreset.MEDIUM,
     approval_wait: ApprovalWait | None = None,
+    editorial_focus: str | None = None,
 ) -> List[Dict[str, Any]]:
     """API legada: análise, aprovação bloqueante e render no mesmo processo."""
     vpath = Path(video_path_str)
@@ -146,7 +149,9 @@ def run_pipeline(
         raise FileNotFoundError(f"Arquivo de vídeo não encontrado: {video_path_str}")
 
     artifacts_dir = config.OUTPUT_DIR / "artifacts" / vpath.stem
-    candidate_pool = run_analysis(vpath, artifacts_dir, progress_callback, duration_preset)
+    candidate_pool = run_analysis(
+        vpath, artifacts_dir, progress_callback, duration_preset, editorial_focus
+    )
 
     overrides: Dict[str, str] = {}
     if approval_wait is not None:
