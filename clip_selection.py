@@ -477,6 +477,7 @@ def _call_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
 MODEL_CONTEXT_LIMITS = {
     "gpt-oss-120b": 131072,
     "gpt-oss-20b": 131072,
+    "nemotron-3.5": 1000000,
     "llama-3.3-70b": 131072,
     "llama3.1": 128000,
     "llama-4": 131072,

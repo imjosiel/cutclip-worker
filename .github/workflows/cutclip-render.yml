@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 360
     env:
       CUTCLIP_ENV: ${{ secrets.CUTCLIP_ENV }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || 'nvidia/nemotron-3.5-super-vl:free' }}
       CUTCLIP_JOB_JSON: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload) || format('{{"job_id":"{0}"}}', inputs.job_id) }}
     steps:
       - uses: actions/checkout@v4
