@@ -47,6 +47,42 @@ class ClipCandidate(BaseModel):
     visual_reason: Optional[str] = None
     cover_timestamp_sec: Optional[float] = None
     cover_path: Optional[str] = None
+    # Nome do arquivo da capa no storage (04_capas/<candidate_id>.jpg),
+    # preenchido no upload cloud; cover_path é só o caminho local efêmero.
+    cover_filename: Optional[str] = None
+
+
+def cut_metadata(candidate: "ClipCandidate") -> Dict[str, Any]:
+    """Metadados do corte publicados pra API/UI (Fase 1): decomposição da
+    nota, justificativa, trecho no original, transcrição e visual.
+    Palavras com tempo relativo ao início do corte (base do .srt)."""
+    words = [
+        {
+            "word": w.word,
+            "start": round(max(0.0, w.start - candidate.start_sec), 3),
+            "end": round(max(0.0, w.end - candidate.start_sec), 3),
+        }
+        for w in candidate.words
+    ]
+    return {
+        "candidate_id": candidate.candidate_id,
+        "reason": candidate.reason,
+        "start_sec": candidate.start_sec,
+        "end_sec": candidate.end_sec,
+        "score_breakdown": {
+            "hook": candidate.hook_strength,
+            "context": candidate.context_independence,
+            "substance": candidate.substance_density,
+            "payoff": candidate.payoff_clarity,
+        },
+        "visual_score": candidate.visual_score,
+        "scene_type": candidate.scene_type,
+        "visual_reason": candidate.visual_reason,
+        "cover_filename": candidate.cover_filename,
+        "cover_timestamp_sec": candidate.cover_timestamp_sec,
+        "transcript": " ".join(w["word"] for w in words).strip(),
+        "words": words,
+    }
 
 
 class CandidatePoolArtifact(BaseModel):
