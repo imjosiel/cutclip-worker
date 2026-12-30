@@ -16,7 +16,8 @@ jobs:
     timeout-minutes: 360
     env:
       CUTCLIP_ENV: ${{ secrets.CUTCLIP_ENV }}
-      # Seleção de cortes: com NVIDIA_API_KEY dentro do secret CUTCLIP_ENV,
+      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      # Seleção de cortes: com o secret NVIDIA_API_KEY presente,
       # config.py usa a NVIDIA NIM como principal (free 40 req/min, 10 mil/dia)
       # e o OpenRouter já configurado em LLM_* como reserva automática.
       # Sem a key, segue no OpenRouter com este modelo (sobrescreve o do secret).
