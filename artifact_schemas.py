@@ -41,6 +41,12 @@ class ClipCandidate(BaseModel):
     substance_density: float = Field(ge=0.0, le=1.0)
     quality_score: float = Field(ge=0.0, le=1.0)
     words: List[WordTimestamp] = Field(default_factory=list)
+    # Stage 2.5 (visual_scoring): preenchidos quando o modelo de visão roda.
+    visual_score: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    scene_type: Optional[str] = None
+    visual_reason: Optional[str] = None
+    cover_timestamp_sec: Optional[float] = None
+    cover_path: Optional[str] = None
 
 
 class CandidatePoolArtifact(BaseModel):

@@ -62,6 +62,10 @@ def run_analysis(
         editorial_focus=editorial_focus,
     )
 
+    # Stage 2.5: nota visual + capa (opcional, não-fatal — ver visual_scoring).
+    from visual_scoring import apply_visual_scores
+    candidate_pool = apply_visual_scores(candidate_pool, vpath, preset_artifacts_dir)
+
     # Reescrita dos títulos com o Hy4 (opcional, antes da aprovação).
     if config.TITLE_PROVIDER == "hy4":
         from hy4_titles import improve_titles

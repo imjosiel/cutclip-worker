@@ -108,6 +108,10 @@ RENDER_PROVIDER = os.getenv("RENDER_PROVIDER", "local").lower()
 # OpenCode CLI antes da aprovação; "none" = mantém os títulos do LLM da Stage 2.
 TITLE_PROVIDER = os.getenv("TITLE_PROVIDER", "none").lower()
 
+# Stage 2.5: nota visual + capa pelo modelo multimodal. "auto" roda quando
+# o provedor principal é openai_compatible (Nemotron VL); "off" desliga.
+VISUAL_SCORING = os.getenv("VISUAL_SCORING", "auto").lower()
+
 # Foco editorial padrão dos cortes/títulos. Cada job pode sobrescrever pelo
 # campo `editorial_focus` do payload; string vazia desliga o foco (seleção neutra).
 EDITORIAL_FOCUS = os.getenv(
