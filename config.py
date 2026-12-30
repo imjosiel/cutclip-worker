@@ -46,6 +46,39 @@ try:
 except (TypeError, ValueError):
     LLM_EXTRA_BODY = {}
 
+# Provedor de reserva (opcional): se o principal recusar por cota, sumir do
+# catálogo (404/410) ou cair (5xx/conexão), a seleção tenta o reserva uma
+# vez antes de desistir. Ex. produção: NVIDIA NIM principal
+# (integrate.api.nvidia.com, 40 req/min e 10 mil/dia no free) com
+# OpenRouter free de reserva. Sem LLM_FALLBACK_BASE_URL+MODEL, sem reserva.
+LLM_FALLBACK_BASE_URL = os.getenv("LLM_FALLBACK_BASE_URL", "")
+LLM_FALLBACK_API_KEY = os.getenv("LLM_FALLBACK_API_KEY", "")
+LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "")
+try:
+    LLM_FALLBACK_EXTRA_BODY = json.loads(os.getenv("LLM_FALLBACK_EXTRA_BODY", "{}") or "{}")
+except (TypeError, ValueError):
+    LLM_FALLBACK_EXTRA_BODY = {}
+
+# Atalho de produção: com NVIDIA_API_KEY no ambiente, a NVIDIA vira o
+# principal e o que já estava configurado em LLM_* (OpenRouter) vira a
+# reserva — basta acrescentar a linha NVIDIA_API_KEY=<key> ao secret
+# CUTCLIP_ENV, sem tocar nas outras variáveis. Sem a key, nada muda.
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
+if NVIDIA_API_KEY and LLM_PROVIDER == "openai_compatible":
+    if not LLM_FALLBACK_BASE_URL and LLM_BASE_URL and "integrate.api.nvidia.com" not in LLM_BASE_URL:
+        LLM_FALLBACK_BASE_URL = LLM_BASE_URL
+        LLM_FALLBACK_API_KEY = LLM_FALLBACK_API_KEY or LLM_API_KEY
+        # O LLM_MODEL antigo pode ser um free já desativado; no OpenRouter a
+        # reserva é o mesmo Nemotron, na variante :free.
+        LLM_FALLBACK_MODEL = LLM_FALLBACK_MODEL or (
+            "nvidia/nemotron-3.5-super-vl:free" if "openrouter" in LLM_BASE_URL else LLM_MODEL
+        )
+        LLM_FALLBACK_EXTRA_BODY = LLM_FALLBACK_EXTRA_BODY or {"reasoning_effort": "none"}
+    LLM_BASE_URL = "https://integrate.api.nvidia.com/v1"
+    LLM_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    LLM_API_KEY = NVIDIA_API_KEY
+    LLM_EXTRA_BODY = LLM_EXTRA_BODY or {"reasoning_effort": "none"}
+
 OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR", "./output")).resolve()
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", "./uploads")).resolve()
 MODEL_CACHE_DIR = Path(os.getenv("MODEL_CACHE_DIR", "./models")).resolve()

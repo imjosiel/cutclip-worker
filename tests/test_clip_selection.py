@@ -1095,3 +1095,74 @@ def test_failed_window_is_skipped_but_all_failing_raises(monkeypatch, capsys):
         clip_selection.select_clip_candidates(
             transcript, client=object(), duration_preset=ClipDurationPreset.SHORT
         )
+
+
+def test_context_limit_nvidia_nemotron_is_262k_not_1m():
+    from clip_selection import context_limit_for_model
+    assert context_limit_for_model("nvidia/nemotron-3.5-super-vl-120b-a12b") == 262144
+    assert context_limit_for_model("nvidia/nemotron-3.5-super-vl:free") == 1000000
+
+
+def test_fallback_used_when_primary_rate_limited(monkeypatch):
+    import clip_selection
+    monkeypatch.setattr(config, "LLM_FALLBACK_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setattr(config, "LLM_FALLBACK_MODEL", "nvidia/nemotron-3.5-super-vl:free")
+    monkeypatch.setattr(config, "LLM_FALLBACK_API_KEY", "test")
+    monkeypatch.setattr(config, "LLM_FALLBACK_EXTRA_BODY", {})
+    calls = []
+
+    def fake_call_llm(transcript, client, provider, preset, focus=None, model=None, extra_body=None):
+        calls.append(model)
+        if model is None:
+            raise clip_selection.RateLimitError("429 rate limit")
+        return [{"start_sec": 10.0}]
+
+    monkeypatch.setattr(clip_selection, "_call_llm", fake_call_llm)
+    monkeypatch.setattr(clip_selection, "_build_fallback_client", lambda: object())
+    raw = clip_selection._call_llm_with_fallback(
+        _make_transcript(), object(), "openai_compatible",
+        ClipDurationPreset.MEDIUM, allow_fallback=True,
+    )
+    assert raw == [{"start_sec": 10.0}]
+    assert calls == [None, "nvidia/nemotron-3.5-super-vl:free"]
+
+
+def test_no_fallback_for_invalid_request(monkeypatch):
+    import clip_selection
+    monkeypatch.setattr(config, "LLM_FALLBACK_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setattr(config, "LLM_FALLBACK_MODEL", "x")
+
+    def fake_call_llm(*a, **k):
+        err = RuntimeError("bad request")
+        err.status_code = 400
+        raise err
+
+    monkeypatch.setattr(clip_selection, "_call_llm", fake_call_llm)
+    with pytest.raises(RuntimeError, match="bad request"):
+        clip_selection._call_llm_with_fallback(
+            _make_transcript(), object(), "openai_compatible",
+            ClipDurationPreset.MEDIUM, allow_fallback=True,
+        )
+
+
+def test_nvidia_key_promotes_nvidia_and_demotes_openrouter_to_fallback(monkeypatch):
+    import importlib
+    monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("LLM_BASE_URL", "https://openrouter.ai/api/v1")
+    monkeypatch.setenv("LLM_MODEL", "modelo-free-desativado")
+    monkeypatch.setenv("LLM_API_KEY", "openrouter-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvidia-key")
+    for var in ("LLM_FALLBACK_BASE_URL", "LLM_FALLBACK_MODEL", "LLM_FALLBACK_API_KEY",
+                "LLM_EXTRA_BODY", "LLM_FALLBACK_EXTRA_BODY"):
+        monkeypatch.delenv(var, raising=False)
+    try:
+        cfg = importlib.reload(config)
+        assert cfg.LLM_BASE_URL == "https://integrate.api.nvidia.com/v1"
+        assert cfg.LLM_MODEL == "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        assert cfg.LLM_API_KEY == "nvidia-key"
+        assert cfg.LLM_FALLBACK_BASE_URL == "https://openrouter.ai/api/v1"
+        assert cfg.LLM_FALLBACK_MODEL == "nvidia/nemotron-3.5-super-vl:free"
+        assert cfg.LLM_FALLBACK_API_KEY == "openrouter-key"
+    finally:
+        monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+        importlib.reload(config)

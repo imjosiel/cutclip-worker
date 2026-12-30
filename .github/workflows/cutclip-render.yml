@@ -16,6 +16,10 @@ jobs:
     timeout-minutes: 360
     env:
       CUTCLIP_ENV: ${{ secrets.CUTCLIP_ENV }}
+      # Seleção de cortes: com NVIDIA_API_KEY dentro do secret CUTCLIP_ENV,
+      # config.py usa a NVIDIA NIM como principal (free 40 req/min, 10 mil/dia)
+      # e o OpenRouter já configurado em LLM_* como reserva automática.
+      # Sem a key, segue no OpenRouter com este modelo (sobrescreve o do secret).
       LLM_MODEL: ${{ vars.LLM_MODEL || 'nvidia/nemotron-3.5-super-vl:free' }}
       CUTCLIP_JOB_JSON: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload) || format('{{"job_id":"{0}"}}', inputs.job_id) }}
     steps:

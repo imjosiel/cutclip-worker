@@ -371,9 +371,9 @@ def _build_client(provider: str) -> Any:
     raise ValueError(f"LLM_PROVIDER desconhecido: {provider!r} (use 'anthropic', 'openai_compatible' ou 'ollama')")
 
 
-def _call_anthropic(client: Any, prompt: str) -> List[Dict[str, Any]]:
+def _call_anthropic(client: Any, prompt: str, model: Optional[str] = None) -> List[Dict[str, Any]]:
     response = client.messages.create(
-        model=config.LLM_MODEL,
+        model=model or config.LLM_MODEL,
         max_tokens=config.LLM_MAX_TOKENS,
         tools=[_ANTHROPIC_TOOL],
         tool_choice={"type": "tool", "name": _TOOL_NAME},
@@ -386,20 +386,21 @@ def _call_anthropic(client: Any, prompt: str) -> List[Dict[str, Any]]:
     return tool_use.input.get("clips", [])
 
 
-def _call_openai_compatible(client: Any, prompt: str) -> List[Dict[str, Any]]:
+def _call_openai_compatible(client: Any, prompt: str, model: Optional[str] = None,
+                            extra_body: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     # Groq às vezes devolve geração vazia (failed_generation: '') — transitório,
     # uma segunda chamada no mesmo prompt costuma responder. Só 1 retry: se o
     # modelo sistematicamente ignora a tool, é pra falhar com mensagem clara.
     tool_calls = None
     for attempt in (1, 2):
         response = client.chat.completions.create(
-            model=config.LLM_MODEL,
+            model=model or config.LLM_MODEL,
             max_tokens=config.LLM_MAX_TOKENS,
             temperature=config.LLM_TEMPERATURE,
             tools=[_OPENAI_TOOL],
             tool_choice={"type": "function", "function": {"name": _TOOL_NAME}},
             messages=[{"role": "user", "content": prompt}],
-            extra_body=config.LLM_EXTRA_BODY,
+            extra_body=config.LLM_EXTRA_BODY if extra_body is None else extra_body,
         )
 
         tool_calls = response.choices[0].message.tool_calls
@@ -412,7 +413,7 @@ def _call_openai_compatible(client: Any, prompt: str) -> List[Dict[str, Any]]:
         # forçado mas responde JSON puro (ex: gpt-oss-20b na Groq). Mesma
         # resposta esperada, só muda o envelope.
         print("[Stage 2] Tool ignorada 2x — caindo pra JSON-mode...")
-        return _call_json_mode(client, prompt)
+        return _call_json_mode(client, prompt, model=model, extra_body=extra_body)
 
     try:
         arguments = json.loads(tool_calls[0].function.arguments)
@@ -443,18 +444,19 @@ def _extract_json_object(raw: str) -> str:
     return text[start:end + 1]
 
 
-def _call_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
+def _call_json_mode(client: Any, prompt: str, model: Optional[str] = None,
+                    extra_body: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Pede JSON puro no prompt e lê direto do content, sem tool-calling.
     Cobre dois casos: (1) Ollama, que força tool_choice de forma pouco
     confiável com Qwen2.5 em prompts grandes (o parser descarta a resposta em
     silêncio); (2) modelos que ignoram tool_choice forçado (ex: gpt-oss-20b na
     Groq devolvendo geração vazia) — fallback automático do modo tool."""
     response = client.chat.completions.create(
-        model=config.LLM_MODEL,
+        model=model or config.LLM_MODEL,
         max_tokens=config.LLM_MAX_TOKENS,
         temperature=config.LLM_TEMPERATURE,
         messages=[{"role": "user", "content": prompt + _JSON_MODE_INSTRUCTIONS}],
-        extra_body=config.LLM_EXTRA_BODY,
+        extra_body=config.LLM_EXTRA_BODY if extra_body is None else extra_body,
     )
 
     content = response.choices[0].message.content or ""
@@ -477,6 +479,8 @@ def _call_json_mode(client: Any, prompt: str) -> List[Dict[str, Any]]:
 MODEL_CONTEXT_LIMITS = {
     "gpt-oss-120b": 131072,
     "gpt-oss-20b": 131072,
+    # Na API da NVIDIA o mesmo modelo serve 262K; no OpenRouter, 1M.
+    "nemotron-3.5-super-vl-120b": 262144,
     "nemotron-3.5": 1000000,
     "llama-3.3-70b": 131072,
     "llama3.1": 128000,
@@ -627,9 +631,11 @@ def _call_llm(
     provider: str,
     duration_preset: ClipDurationPreset,
     editorial_focus: Optional[str] = None,
+    model: Optional[str] = None,
+    extra_body: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     prompt = _build_user_prompt(transcript, duration_preset, editorial_focus)
-    model = config.LLM_MODEL
+    model = model or config.LLM_MODEL
     est_tokens = estimate_prompt_tokens(prompt)
     limit = context_limit_for_model(model)
     print(f"[Stage 2] Prompt: {len(prompt)} chars (~{est_tokens} tokens) "
@@ -643,11 +649,11 @@ def _call_llm(
     while True:
         try:
             if provider == "anthropic":
-                raw = _call_anthropic(client, prompt)
+                raw = _call_anthropic(client, prompt, model=model)
             elif provider == "ollama":
-                raw = _call_json_mode(client, prompt)
+                raw = _call_json_mode(client, prompt, model=model, extra_body=extra_body)
             else:
-                raw = _call_openai_compatible(client, prompt)
+                raw = _call_openai_compatible(client, prompt, model=model, extra_body=extra_body)
             break
         except Exception as err:
             translated = _translate_provider_error(err, est_tokens, limit, model)
@@ -666,6 +672,55 @@ def _call_llm(
     elapsed = time.monotonic() - started
     print(f"[Stage 2] Resposta do LLM em {elapsed:.1f}s: {len(raw)} candidato(s) bruto(s).")
     return raw
+
+
+def _fallback_configured() -> bool:
+    return bool(config.LLM_FALLBACK_BASE_URL and config.LLM_FALLBACK_MODEL)
+
+
+def _build_fallback_client() -> Any:
+    from openai import OpenAI
+    return OpenAI(
+        api_key=config.LLM_FALLBACK_API_KEY or "not-needed",
+        base_url=config.LLM_FALLBACK_BASE_URL,
+        timeout=config.LLM_TIMEOUT_SEC,
+    )
+
+
+def _worth_fallback(err: Exception) -> bool:
+    """Reserva só pra falha do provedor, não pra prompt inválido: cota
+    esgotada, tool quebrada, contexto estourado no principal (o reserva pode
+    ter contexto maior), modelo sumido do catálogo (404/410), 5xx ou erro
+    de conexão/timeout."""
+    if isinstance(err, (RateLimitError, ToolOutputError, ContextTooLongError)):
+        return True
+    status = getattr(err, "status_code", None) or getattr(getattr(err, "response", None), "status_code", None)
+    if status in (404, 410, 429) or (isinstance(status, int) and status >= 500):
+        return True
+    return type(err).__name__ in ("APIConnectionError", "APITimeoutError", "ConnectError", "TimeoutException")
+
+
+def _call_llm_with_fallback(
+    transcript: TranscriptArtifact,
+    client: Any,
+    provider: str,
+    duration_preset: ClipDurationPreset,
+    editorial_focus: Optional[str] = None,
+    allow_fallback: bool = False,
+) -> List[Dict[str, Any]]:
+    try:
+        return _call_llm(transcript, client, provider, duration_preset, editorial_focus)
+    except Exception as err:
+        if not (allow_fallback and _fallback_configured() and _worth_fallback(err)):
+            raise
+        print(f"[Stage 2] Provedor principal falhou ({type(err).__name__}: {str(err)[:200]}). "
+              f"Tentando reserva {config.LLM_FALLBACK_MODEL} em {config.LLM_FALLBACK_BASE_URL}...")
+        return _call_llm(
+            transcript, _build_fallback_client(), "openai_compatible",
+            duration_preset, editorial_focus,
+            model=config.LLM_FALLBACK_MODEL,
+            extra_body=config.LLM_FALLBACK_EXTRA_BODY,
+        )
 
 
 def _split_transcript_for_budget(
@@ -744,6 +799,7 @@ def select_clip_candidates(
             return CandidatePoolArtifact(**json.load(f))
 
     provider = provider or config.LLM_PROVIDER
+    allow_fallback = client is None
     if client is None:
         client = _build_client(provider)
 
@@ -752,7 +808,7 @@ def select_clip_candidates(
     budget = effective_request_budget()
     probe_tokens = estimate_prompt_tokens(_format_transcript_for_prompt(transcript)) + 1200
     if probe_tokens + config.LLM_MAX_TOKENS + 1000 <= budget:
-        raw_clips = _call_llm(transcript, client, provider, duration_preset, editorial_focus)
+        raw_clips = _call_llm_with_fallback(transcript, client, provider, duration_preset, editorial_focus, allow_fallback=allow_fallback)
     else:
         # Vídeo longo e/ou plano com TPM baixo (ex: free da Groq): fatia em
         # janelas com sobreposição e julga cada uma. A fusão/dedup abaixo
@@ -772,7 +828,7 @@ def select_clip_candidates(
                 time.sleep(chunk_delay)
             print(f"[Stage 2] Janela {n}/{len(parts)} ({len(part.segments)} segmentos)...")
             try:
-                raw_clips.extend(_call_llm(part, client, provider, duration_preset, editorial_focus))
+                raw_clips.extend(_call_llm_with_fallback(part, client, provider, duration_preset, editorial_focus, allow_fallback=allow_fallback))
             except (ToolOutputError, ContextTooLongError) as err:
                 # Uma janela podre não pode matar o vídeo inteiro: pula com log
                 # alto. Se TODAS falharem, o "nenhum corte válido" abaixo falha.
