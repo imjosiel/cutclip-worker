@@ -6,6 +6,7 @@ from pathlib import Path
 import redis
 
 import config
+from artifact_schemas import cut_metadata
 from pipeline import run_pipeline
 from schemas import CreateJobPayload, DraftCut, JobStatusEnum, JobStatusProgressPayload, RenderedCut
 
@@ -67,6 +68,7 @@ def process_job(r: redis.Redis, job_payload: CreateJobPayload) -> None:
                 "title": c.title,
                 "duration_sec": c.duration_sec,
                 "score": max(0, min(100, round(c.quality_score * 100))),
+                **{k: v for k, v in cut_metadata(c).items() if k != "candidate_id"},
             }
             for c in candidate_pool.candidates
         ]

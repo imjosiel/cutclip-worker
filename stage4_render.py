@@ -3,7 +3,7 @@ exportação de timeline pra cada corte selecionado."""
 from pathlib import Path
 from typing import Any, Dict, List
 
-from artifact_schemas import CandidatePoolArtifact, EditCompositionArtifact
+from artifact_schemas import CandidatePoolArtifact, EditCompositionArtifact, cut_metadata
 from captions import generate_karaoke_ass
 from export_nle_xml import export_fcpxml_sequence
 from ffmpeg_render import render_vertical_clip
@@ -71,6 +71,7 @@ def run_stage4_render_edits(
             "score": round(cand.quality_score * 100),
             "mp4_filename": edit.output_mp4_filename,
             "xml_filename": edit.output_xml_filename,
+            **cut_metadata(cand),
         })
 
     print(f"[Stage 4] Concluído! {len(rendered_results)} cortes renderizados.")

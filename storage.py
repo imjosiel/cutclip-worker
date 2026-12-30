@@ -23,6 +23,7 @@ OUTPUT_DIRECTORIES = (
     "01_clips_verticais",
     "02_xml_premiere_davinci",
     "03_legendas_ass",
+    "04_capas",
 )
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")

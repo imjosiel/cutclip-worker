@@ -4,12 +4,13 @@ Contrato de entrada: um único dict `job` após o FlowContext, compatível com
 POST /v1/flow-runs usando input:[{job_id, video_url_or_path, style_config,
 duration_preset}]. O slug final é cutclip-worker/process_video.
 """
+from pathlib import Path
 from typing import Any
 
 from render import FlowContext, Workflows
 
 import config
-from artifact_schemas import CandidatePoolArtifact
+from artifact_schemas import CandidatePoolArtifact, cut_metadata
 from cloud_status import progress_callback, publish_status, try_publish_failed
 from pipeline import run_analysis, run_post_approval_render
 from schemas import ClipDurationPreset, CreateJobPayload, JobStatusEnum
@@ -18,6 +19,7 @@ from storage import (
     analysis_key,
     candidate_pool_key,
     create_api_zip,
+    output_key,
     is_s3_uri,
     parse_s3_uri,
     result_key,
@@ -69,6 +71,21 @@ def analyze_job(job: dict) -> dict:
                 duration_preset=payload.duration_preset,
                 editorial_focus=payload.editorial_focus,
             )
+            # Capas da Stage 2.5 sobem pro storage (04_capas) pra API servir
+            # na grade de cortes; falha aqui não derruba a análise.
+            for candidate in pool.candidates:
+                if candidate.cover_path:
+                    cover_local = Path(candidate.cover_path)
+                    if cover_local.is_file():
+                        try:
+                            filename = f"{candidate.candidate_id}.jpg"
+                            store.upload_file(
+                                output_key(job_id, "04_capas", filename), cover_local
+                            )
+                            candidate.cover_filename = filename
+                        except Exception as cover_error:
+                            print(f"[Stage 2.5] aviso: capa de {candidate.candidate_id} "
+                                  f"não subiu ({cover_error}).")
             durable_pool = pool.model_copy(update={"source_video_path": source_uri})
             candidate_pool_uri = store.upload_json(
                 candidate_pool_key(job_id), durable_pool
@@ -100,6 +117,8 @@ def publish_awaiting_titles(analysis: dict) -> dict:
             "title": candidate.title,
             "duration_sec": candidate.duration_sec,
             "score": max(0, min(100, round(candidate.quality_score * 100))),
+            **{k: v for k, v in cut_metadata(candidate).items()
+               if k != "candidate_id"},
         }
         for candidate in pool.candidates
     ]
@@ -143,6 +162,16 @@ def render_approved_job(analysis: dict, titles: dict[str, str]) -> dict:
                 include_kaggle_captions=True,
             )
 
+            # Junta os metadados do candidato em cada corte renderizado
+            # (o Kaggle devolve só título/duração/nota/arquivos).
+            by_id = {c.candidate_id: c for c in pool.candidates}
+            for index, cut in enumerate(cuts):
+                candidate = by_id.get(cut.get("candidate_id")) or (
+                    pool.candidates[index] if index < len(pool.candidates) else None
+                )
+                if candidate is not None:
+                    for key, value in cut_metadata(candidate).items():
+                        cut.setdefault(key, value)
             local_zip = create_api_zip(
                 job_id, output_dir, workspace / f"cutclip-{job_id}.zip"
             )

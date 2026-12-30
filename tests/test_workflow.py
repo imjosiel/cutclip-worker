@@ -379,12 +379,16 @@ def test_awaiting_titles_is_published_from_b2_pool(monkeypatch):
     assert result == {"job_id": "job-1", "draft_count": 1}
     args, kwargs = published.call_args
     assert args[:3] == ("job-1", JobStatusEnum.AWAITING_TITLES, 40.0)
-    assert kwargs["drafts"] == [{
-        "candidate_id": "cand_01",
-        "title": "Título original",
-        "duration_sec": 30.0,
-        "score": 91,
-    }]
+    draft = kwargs["drafts"][0]
+    assert draft["candidate_id"] == "cand_01"
+    assert draft["title"] == "Título original"
+    assert draft["score"] == 91
+    # Fase 1: decomposição, justificativa e trecho no original vão junto.
+    assert draft["reason"] == "Gancho e fechamento"
+    assert draft["start_sec"] == 1.0 and draft["end_sec"] == 31.0
+    assert draft["score_breakdown"] == {
+        "hook": 0.9, "context": 0.9, "substance": 0.9, "payoff": 0.9,
+    }
 
 
 def test_completed_is_published_from_manifest_without_render(monkeypatch):

@@ -1,7 +1,7 @@
 """Contratos da fila de jobs — compartilhados (em forma, não em código) com o
 DTO da API NestJS que publica esses jobs no Redis."""
 from enum import Enum
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -50,6 +50,20 @@ class RenderedCut(BaseModel):
     score: int
     mp4_filename: str
     xml_filename: str
+    # Fase 1: metadados pra UI (decomposição, justificativa, transcrição,
+    # visual/capa). Opcionais pra compatibilidade com payloads antigos.
+    candidate_id: Optional[str] = None
+    reason: Optional[str] = None
+    start_sec: Optional[float] = None
+    end_sec: Optional[float] = None
+    score_breakdown: Optional[Dict[str, float]] = None
+    visual_score: Optional[float] = None
+    scene_type: Optional[str] = None
+    visual_reason: Optional[str] = None
+    cover_filename: Optional[str] = None
+    cover_timestamp_sec: Optional[float] = None
+    transcript: Optional[str] = None
+    words: Optional[List[Dict[str, Any]]] = None
 
 
 class DraftCut(BaseModel):
@@ -59,6 +73,19 @@ class DraftCut(BaseModel):
     title: str
     duration_sec: float
     score: int
+    # Fase 1: metadados pra UI (decomposição, justificativa, transcrição,
+    # visual/capa). Opcionais pra compatibilidade com payloads antigos.
+    reason: Optional[str] = None
+    start_sec: Optional[float] = None
+    end_sec: Optional[float] = None
+    score_breakdown: Optional[Dict[str, float]] = None
+    visual_score: Optional[float] = None
+    scene_type: Optional[str] = None
+    visual_reason: Optional[str] = None
+    cover_filename: Optional[str] = None
+    cover_timestamp_sec: Optional[float] = None
+    transcript: Optional[str] = None
+    words: Optional[List[Dict[str, Any]]] = None
 
 
 class JobStatusProgressPayload(BaseModel):
