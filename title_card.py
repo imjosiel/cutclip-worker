@@ -29,7 +29,27 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
-def generate_title_card_png(title_text: str, output_png_path: Path, video_w: int = 1080, video_h: int = 1920) -> Path:
+def _hex_to_rgba(value: str | None) -> tuple[int, int, int, int]:
+    """Cor primária do kit de marca (#RRGGBB); inválida/ausente = branco histórico."""
+    match = re.fullmatch(r"#([0-9A-Fa-f]{6})", (value or "").strip())
+    if not match:
+        return (255, 255, 255, 255)
+    hex_value = match.group(1)
+    return (
+        int(hex_value[0:2], 16),
+        int(hex_value[2:4], 16),
+        int(hex_value[4:6], 16),
+        255,
+    )
+
+
+def generate_title_card_png(
+    title_text: str,
+    output_png_path: Path,
+    video_w: int = 1080,
+    video_h: int = 1920,
+    fill_color: str | None = None,
+) -> Path:
     clean_title = re.sub(r"[^\w\s\-,.!?]", "", title_text).strip().upper()
     if not clean_title:
         clean_title = FALLBACK_TITLE
@@ -63,7 +83,7 @@ def generate_title_card_png(title_text: str, output_png_path: Path, video_w: int
     bx2 = bx1 + box_w
     by2 = by1 + box_h
 
-    draw.rounded_rectangle([bx1, by1, bx2, by2], radius=22, fill=(255, 255, 255, 255))
+    draw.rounded_rectangle([bx1, by1, bx2, by2], radius=22, fill=_hex_to_rgba(fill_color))
 
     curr_y = by1 + 25
     for idx, line in enumerate(lines):
