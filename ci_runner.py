@@ -1,8 +1,9 @@
-"""Entrypoint das duas automações do GitHub Actions.
+"""Entrypoint das automações do GitHub Actions.
 
 `analyze` roda quando o projeto é criado. `render` roda depois que a API grava
-os títulos aprovados no Redis. Nenhum dos dois mantém uma instância viva enquanto
-o usuário revisa os títulos.
+os títulos aprovados no Redis. `rerender` (Fase 2) re-renderiza um corte só
+a partir do editor/kit de marca, reaproveitando os artefatos do B2. Nenhum
+deles mantém uma instância viva enquanto o usuário revisa/edita.
 """
 import argparse
 import json
@@ -11,6 +12,7 @@ import time
 from typing import Any
 
 from cloud_status import create_redis_client, try_publish_failed
+from rerender import rerender_job
 from storage import S3Store, analysis_key, validate_job_id
 from workflow import (
     analyze_job,
@@ -82,12 +84,33 @@ def run_render() -> None:
         raise
 
 
+def run_rerender() -> None:
+    job = _job_payload()
+    job_id = str(job.get("job_id", "unknown"))
+    cut_id = str(job["cut_id"]) if job.get("cut_id") else None
+    candidate_id = str(job["candidate_id"]) if job.get("candidate_id") else None
+    try:
+        rerender_job(job)
+    except Exception as error:
+        # FAILED só deste corte (ids no payload): os outros cortes e o
+        # projeto continuam como estavam.
+        try_publish_failed(
+            job_id,
+            error,
+            rerender_cut_id=cut_id,
+            rerender_candidate_id=candidate_id,
+        )
+        raise
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("analyze", "render"))
+    parser.add_argument("stage", choices=("analyze", "render", "rerender"))
     args = parser.parse_args()
     if args.stage == "analyze":
         run_analyze()
+    elif args.stage == "rerender":
+        run_rerender()
     else:
         run_render()
 

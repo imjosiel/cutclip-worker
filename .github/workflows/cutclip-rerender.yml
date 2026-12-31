@@ -1,0 +1,32 @@
+name: CutClip Rerender
+
+on:
+  repository_dispatch:
+    types: [cutclip-rerender]
+  workflow_dispatch:
+    inputs:
+      job_json:
+        description: 'JSON do job de re-render (job_id, cut_id, candidate_id, title, start_sec, end_sec, style_config, framing?, words?, brand?, vocabulary?)'
+        required: true
+        type: string
+
+jobs:
+  rerender:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CUTCLIP_ENV: ${{ secrets.CUTCLIP_ENV }}
+      CUTCLIP_JOB_JSON: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload.job) || inputs.job_json }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Instalar FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Provisionar variáveis do worker
+        run: printf '%s\n' "$CUTCLIP_ENV" > .env
+      - name: Instalar dependências de orquestração
+        run: python -m pip install --upgrade pip && pip install -r requirements-cloud.txt
+      - name: Re-renderizar o corte e publicar resultado
+        run: python ci_runner.py rerender
