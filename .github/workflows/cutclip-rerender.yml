@@ -16,6 +16,13 @@ jobs:
     timeout-minutes: 180
     env:
       CUTCLIP_ENV: ${{ secrets.CUTCLIP_ENV }}
+      # Storage (R2): secrets próprios sobrescrevem o CUTCLIP_ENV (load_dotenv não sobrescreve env)
+      S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
+      S3_REGION: ${{ secrets.S3_REGION }}
+      S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+      S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+      S3_FORCE_PATH_STYLE: ${{ vars.S3_FORCE_PATH_STYLE || 'false' }}
       CUTCLIP_JOB_JSON: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload.job) || inputs.job_json }}
     steps:
       - uses: actions/checkout@v4
