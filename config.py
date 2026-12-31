@@ -10,6 +10,10 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+# Secrets S3 vazios (workflow sem os secrets criados) não podem sombrear o .env
+for _key in [k for k in os.environ if k.startswith("S3_") and not os.environ[k]]:
+    del os.environ[_key]
+
 load_dotenv()
 
 REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
