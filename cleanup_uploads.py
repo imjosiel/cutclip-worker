@@ -7,6 +7,7 @@ credenciais de storage. Cortes e artefatos fora de uploads/ não são tocados.
 import os
 from datetime import datetime, timedelta, timezone
 
+import config  # noqa: F401  (carrega .env e limpa S3_* vazias)
 from storage import S3Store
 
 RETENTION_DAYS = int(os.getenv("UPLOAD_RETENTION_DAYS", "7"))
