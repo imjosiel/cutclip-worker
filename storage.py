@@ -224,6 +224,17 @@ class S3Store:
             raise RuntimeError(f"Fonte não foi materializada em {destination}.")
         return destination
 
+
+    def list_objects(self, prefix: str) -> list[dict[str, Any]]:
+        paginator = self.client.get_paginator("list_objects_v2")
+        objects: list[dict[str, Any]] = []
+        for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
+            objects.extend(page.get("Contents", []))
+        return objects
+
+    def delete_object(self, key: str) -> None:
+        self.client.delete_object(Bucket=self.bucket, Key=key)
+
     def upload_file(self, key: str, local_path: Path, content_type: str | None = None) -> str:
         uri = self._own_uri(key)
         local_path = Path(local_path)
